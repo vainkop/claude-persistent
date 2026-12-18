@@ -2,11 +2,15 @@
 import { expect, test } from 'claude-code/testing'
 
 import {
+  BRIEF_MARK,
   COMMANDS,
   OWNER_VERSION,
   VERSION,
   brief,
+  briefKind,
   briefing,
+  briefsRow,
+  briefsText,
   closing,
   cmd,
   decide,
@@ -15,9 +19,13 @@ import {
   fit,
   fmtLeft,
   fmtTokens,
+  goalLimits,
+  hasLimitsLine,
   hash,
   help,
   isTemplateCheck,
+  limitsBlock,
+  limitsReport,
   newState,
   normalize,
   nudge,
@@ -77,7 +85,7 @@ const GOAL = [
 ].join('\n')
 
 test('version: as the manifest has it, and an owner number above any skill version', () => {
-  expect(VERSION).toBe('1.0.1')
+  expect(VERSION).toBe('1.1.0')
   expect(OWNER_VERSION).toBe(1_000_000)
 })
 
@@ -671,4 +679,222 @@ test('shares: an empty list leaves its rows to the other parts', () => {
   expect(noNext.done > withNext.done).toBe(true)
   expect(noNext.goal > withNext.goal).toBe(true)
   expect(shares(20, { goal: 5, out: 10, next: 0, done: 0 })).toEqual({ goal: 5, out: 10, next: 0, done: 0 })
+})
+
+test('hasLimitsLine: a line that starts with Limits:, bare or after a list or emphasis marker', () => {
+  expect(hasLimitsLine('Fix the parser.\nLimits: do not touch protected/.')).toBe(true)
+  expect(hasLimitsLine('Fix the parser.\n- Limits: no force pushes')).toBe(true)
+  expect(hasLimitsLine('Fix the parser.\n* Limits: no force pushes')).toBe(true)
+  expect(hasLimitsLine('> Limits: read only')).toBe(true)
+  expect(hasLimitsLine('**Limits:** read only')).toBe(true)
+  expect(hasLimitsLine('- **Limits:** read only')).toBe(true)
+  expect(hasLimitsLine('**Limits**: read only')).toBe(true)
+  expect(hasLimitsLine('- **Limits**: none')).toBe(true)
+  expect(hasLimitsLine('1. Limits: do not touch protected/.')).toBe(true)
+  expect(hasLimitsLine('Steps:\n2) Limits: none')).toBe(true)
+  expect(hasLimitsLine('   LIMITS: none')).toBe(true)
+  expect(hasLimitsLine('Task one.\n\nLimits: none\n\nReport back.')).toBe(true)
+  // A capital L only: "limits:" is far more often a key in a config file
+  // than the lead naming limits, and a brief taken for named gets no block.
+  expect(hasLimitsLine('limits: none')).toBe(false)
+  expect(hasLimitsLine('Set the pod size.\nresources:\n  limits:\n    cpu: 500m')).toBe(false)
+  // A sentence that only mentions limits is not the line.
+  expect(hasLimitsLine('Fix the parser. Respect the limits: no force pushes.')).toBe(false)
+  expect(hasLimitsLine('Stay within the Limits: of GOAL.md')).toBe(false)
+  expect(hasLimitsLine('The limits of this task are in GOAL.md.')).toBe(false)
+  expect(hasLimitsLine('Limits are in GOAL.md.')).toBe(false)
+  expect(hasLimitsLine('')).toBe(false)
+})
+
+test('hasLimitsLine: nothing inside a fenced code block counts', () => {
+  expect(hasLimitsLine('Set the pod size.\n```yaml\nresources:\n  Limits:\n    cpu: 500m\n```')).toBe(false)
+  expect(hasLimitsLine('Run this:\n~~~\nLimits: none\n~~~\n')).toBe(false)
+  // After the fence closes, a line counts again.
+  expect(hasLimitsLine('```yaml\nLimits:\n  cpu: 1\n```\nLimits: do not touch protected/.')).toBe(true)
+  // A fence that is never closed runs to the end of the brief.
+  expect(hasLimitsLine('```\nLimits: none')).toBe(false)
+  // Only a fence of the same kind, at least as long, closes it.
+  expect(hasLimitsLine('````\n```\nLimits: none\n~~~~\n````\n')).toBe(false)
+  expect(hasLimitsLine('````\n```\nLimits: none\n````\nLimits: none')).toBe(true)
+})
+
+const LIMITS_DIR = '/proj/.persist/abc'
+const block = (...lines: string[]): string =>
+  [
+    '---',
+    "persist: limits of this session's goal. They bind you too.",
+    ...lines,
+    'These limit what you change and run, not what you read or report. A limit about how the lead session works is not about you. If your task needs you to cross one, stop and tell the lead which one.',
+  ].join('\n')
+
+test('goalLimits: the Constraints and Non-goals lines, with template placeholders dropped', () => {
+  expect(goalLimits(GOAL)).toEqual({ constraints: ['Do not touch prod config.'], nonGoals: ['No refactor of the parser.'] })
+  expect(goalLimits(templates.goal)).toEqual({ constraints: [], nonGoals: [] })
+  expect(goalLimits('')).toEqual({ constraints: [], nonGoals: [] })
+  const mixed = '## Constraints\n<limits: files not to touch>\n- Do not touch protected/.\n  <another placeholder>\n'
+  expect(goalLimits(mixed)).toEqual({ constraints: ['- Do not touch protected/.'], nonGoals: [] })
+})
+
+test('limitsBlock: both sections, one section, none', () => {
+  expect(limitsBlock(goalLimits(GOAL), LIMITS_DIR)).toBe(
+    block('Constraints:', 'Do not touch prod config.', 'Out of scope:', 'No refactor of the parser.'),
+  )
+  expect(limitsBlock({ constraints: ['- Do not touch protected/.'], nonGoals: [] }, LIMITS_DIR)).toBe(
+    block('Constraints:', '- Do not touch protected/.'),
+  )
+  expect(limitsBlock({ constraints: [], nonGoals: ['- No new features.'] }, LIMITS_DIR)).toBe(
+    block('Out of scope:', '- No new features.'),
+  )
+  expect(limitsBlock({ constraints: [], nonGoals: [] }, LIMITS_DIR)).toBe('')
+  expect(limitsBlock(goalLimits(templates.goal), LIMITS_DIR)).toBe('')
+  // The second line is what tells a brief that already has the block.
+  expect(limitsBlock(goalLimits(GOAL), LIMITS_DIR).split('\n')[1]!.startsWith(BRIEF_MARK)).toBe(true)
+  expect(BRIEF_MARK).toBe("persist: limits of this session's goal")
+})
+
+test('limitsBlock: the caps cut at whole lines and say how many were left out', () => {
+  const line = (tag: string, i: number) => `- ${tag} ${String(i).padStart(2, '0')} ${'x'.repeat(94)}`
+  const constraints = Array.from({ length: 20 }, (_, i) => line('constraint', i))
+  const nonGoals = Array.from({ length: 10 }, (_, i) => line('non-goal', i))
+  expect(constraints[0]!.length).toBe(110)
+  expect(nonGoals[0]!.length).toBe(108)
+  const text = limitsBlock({ constraints, nonGoals }, LIMITS_DIR)
+  // 10 lines of 110 and their 9 line breaks are 1109 characters: an 11th line
+  // would go past 1200. 5 lines of 108 and 4 breaks are 544: a 6th passes 600.
+  const shownConstraints = constraints.slice(0, 10)
+  const shownNonGoals = nonGoals.slice(0, 5)
+  expect(text).toBe(
+    block(
+      'Constraints:',
+      ...shownConstraints,
+      'Out of scope:',
+      ...shownNonGoals,
+      `15 more line(s) not shown. Full text: ${LIMITS_DIR}/GOAL.md`,
+    ),
+  )
+  expect(shownConstraints.join('\n').length <= 1200).toBe(true)
+  expect([...shownConstraints, constraints[10]!].join('\n').length > 1200).toBe(true)
+  expect(shownNonGoals.join('\n').length <= 600).toBe(true)
+  expect([...shownNonGoals, nonGoals[5]!].join('\n').length > 600).toBe(true)
+
+  // Nothing left out: no such line.
+  expect(limitsBlock({ constraints: constraints.slice(0, 3), nonGoals: [] }, LIMITS_DIR).includes('more line(s)')).toBe(false)
+  // A section whose first line alone is over its cap shows no title, and its
+  // lines are counted as left out.
+  const long = limitsBlock({ constraints: ['y'.repeat(1300)], nonGoals: ['- No new features.'] }, LIMITS_DIR)
+  expect(long).toBe(block('Out of scope:', '- No new features.', `1 more line(s) not shown. Full text: ${LIMITS_DIR}/GOAL.md`))
+})
+
+test('briefKind: one kind for each row of the table', () => {
+  const plain = { prompt: 'Fix the parser.', fork: false }
+  const text = limitsBlock(goalLimits(GOAL), LIMITS_DIR)
+  // skipped: a resumed agent, a workflow agent, a fork, a brief that has the block.
+  expect(briefKind({ ...plain, resume: { agentId: 'a1' } }, true, text)).toBe('skipped')
+  expect(briefKind({ ...plain, workflow: { runId: 'wf_1', agentIndex: 1 } }, true, text)).toBe('skipped')
+  expect(briefKind({ ...plain, fork: true }, true, text)).toBe('skipped')
+  expect(briefKind({ prompt: `Fix the parser.\n\n${text}`, fork: false }, true, text)).toBe('skipped')
+  // Skipped wins over a Limits: line.
+  expect(briefKind({ prompt: 'Limits: none', fork: true }, true, text)).toBe('skipped')
+  // named: the brief has a Limits: line, whatever the setting and GOAL.md say.
+  expect(briefKind({ prompt: 'Fix the parser.\nLimits: none', fork: false }, true, text)).toBe('named')
+  expect(briefKind({ prompt: 'Fix the parser.\nLimits: none', fork: false }, false, '')).toBe('named')
+  // added: no Limits: line, adding on, and a real limit to add.
+  expect(briefKind(plain, true, text)).toBe('added')
+  // bare: no Limits: line, and adding off or nothing to add.
+  expect(briefKind(plain, false, text)).toBe('bare')
+  expect(briefKind(plain, true, '')).toBe('bare')
+})
+
+test('newState and normalize: the brief counts start at 0; adding is on for a new goal, off for an older one', () => {
+  const s = newState(NOW, {}, 'x')
+  expect(s.briefs_named).toBe(0)
+  expect(s.briefs_added).toBe(0)
+  expect(s.briefs_bare).toBe(0)
+  expect(s.briefs_skipped).toBe(0)
+  expect(s.briefs_missed).toBe(0)
+  expect(s.brief_limits).toBe(true)
+
+  // A state file written before these fields existed: its goal keeps running
+  // as it did, with nothing added to briefs.
+  const old = normalize({ status: 'active', turns: 2 })
+  expect(old?.briefs_named).toBe(0)
+  expect(old?.briefs_added).toBe(0)
+  expect(old?.briefs_bare).toBe(0)
+  expect(old?.briefs_skipped).toBe(0)
+  expect(old?.briefs_missed).toBe(0)
+  expect(old?.brief_limits).toBe(false)
+
+  const kept = normalize({ status: 'active', briefs_named: 9, briefs_added: 4, briefs_bare: 1, briefs_skipped: 2, briefs_missed: 1, brief_limits: false })
+  expect(kept?.briefs_named).toBe(9)
+  expect(kept?.briefs_added).toBe(4)
+  expect(kept?.briefs_bare).toBe(1)
+  expect(kept?.briefs_skipped).toBe(2)
+  expect(kept?.briefs_missed).toBe(1)
+  expect(kept?.brief_limits).toBe(false)
+  expect(normalize({ status: 'active', brief_limits: true })?.brief_limits).toBe(true)
+  expect(normalize({ status: 'active', brief_limits: 'yes' })?.brief_limits).toBe(false)
+  // What a new goal writes reads back the same.
+  expect(normalize(JSON.parse(JSON.stringify(s)))?.brief_limits).toBe(true)
+})
+
+test('briefsText, briefsRow and statusText: the counts, with the parts that are 0 left out', () => {
+  expect(briefsText(fresh())).toBe('')
+  expect(briefsRow(fresh())).toBe('')
+  const counted = fresh({ briefs_named: 9, briefs_added: 4, briefs_skipped: 1 })
+  expect(briefsText(counted)).toBe('14: 9 named limits, 4 got them from persist, 1 skipped')
+  expect(briefsRow(counted)).toBe('briefs: 9 named limits · 4 added · 1 skipped')
+  expect(briefsText(fresh({ briefs_added: 1 }))).toBe('1: 1 got them from persist')
+  expect(briefsText(fresh({ briefs_named: 2, briefs_bare: 3 }))).toBe('5: 2 named limits, 3 had none')
+  expect(briefsRow(fresh({ briefs_named: 2, briefs_bare: 3 }))).toBe('briefs: 2 named limits · 3 had none')
+  expect(briefsRow(fresh({ briefs_added: 2, briefs_missed: 1, briefs_skipped: 3 }))).toBe('briefs: 2 added · 1 missed · 3 skipped')
+
+  expect(statusText(fresh(), NOW, DIR, false).includes('briefs:')).toBe(false)
+  const lines = statusText(counted, NOW, DIR, false).split('\n')
+  expect(lines).toContain('briefs:     14: 9 named limits, 4 got them from persist, 1 skipped')
+  expect(lines.some(line => line.startsWith('WARNING'))).toBe(false)
+  const missed = statusText(fresh({ briefs_added: 4, briefs_missed: 2 }), NOW, DIR, false).split('\n')
+  const at = missed.indexOf('briefs:     4: 4 got them from persist')
+  expect(at >= 0).toBe(true)
+  expect(missed[at + 1]).toBe('WARNING: 2 brief(s) did not reach the agent as persist wrote them')
+})
+
+test('limitsReport: whether adding is on, and the counts', () => {
+  expect(limitsReport(fresh())).toBe(
+    "Adding the goal's limits to agent briefs: on.\nNo brief counted yet.",
+  )
+  expect(limitsReport(fresh({ brief_limits: false, briefs_named: 2, briefs_bare: 1, briefs_missed: 1 }))).toBe(
+    "Adding the goal's limits to agent briefs: off.\n3 briefs: 2 named limits, 1 had none\nWARNING: 1 brief(s) did not reach the agent as persist wrote them",
+  )
+  expect(limitsReport(fresh({ briefs_added: 1 })).split('\n')[1]).toBe('1 brief: 1 got them from persist')
+})
+
+test('parseArgs: /do limits in three exact forms, and an objective that starts with limits', () => {
+  expect(parseArgs('limits', true)).toEqual({ mode: 'limits' })
+  expect(parseArgs('limits on', true)).toEqual({ mode: 'limits', set: true })
+  expect(parseArgs('limits off', true)).toEqual({ mode: 'limits', set: false })
+  expect(parseArgs('LIMITS Off', true)).toEqual({ mode: 'limits', set: false })
+  expect(parseArgs('limits', false)).toEqual({ mode: 'limits' })
+  expect(parseArgs('limits of the API rate are wrong, fix them', false)).toEqual({
+    mode: 'new',
+    objective: 'limits of the API rate are wrong, fix them',
+    limits: {},
+  })
+  expect(parseArgs('limits off by one in the pager', false).mode).toBe('new')
+})
+
+test('the lead is asked to name limits: in the brief, and on review turns', () => {
+  const rule =
+    "You hand work to a subagent or a teammate: put the limits that apply to its task in the brief, on a line that starts with `Limits:`. Write `Limits: none` when no limit touches the task. persist adds the goal's Constraints and Non-goals to a brief that has no such line, unless the user turned that off."
+  const { context } = setupPrompt('make the suite green', DIR, fresh())
+  const rules = context.slice(context.indexOf('While the goal is active:'))
+  expect(rules).toContain(`\n- ${rule}\n`)
+  expect(briefing(fresh({ objective: '' }), DIR, GOAL)).toContain(rule)
+
+  const review = nudge(decide(fresh({ turns: 4, goal_sha: 'g1' }), facts()), said())
+  expect(review.context).toContain('Rules, in case they left your context:')
+  expect(review.context).toContain('a line that starts with `Limits:`')
+  const plain = nudge(decide(fresh({ turns: 1, goal_sha: 'g1' }), facts()), said())
+  expect(plain.context.includes('Limits:')).toBe(false)
+
+  expect(help()).toContain('/do limits [on|off]')
 })

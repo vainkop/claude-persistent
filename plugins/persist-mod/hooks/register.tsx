@@ -6,6 +6,8 @@
 //   command.run     /do <objective> | status | pane | check | continue | extend | off
 //   turn.complete   the main loop finished a turn: run check.sh and decide
 //   tool.call       the three tools Claude gets while a goal is active
+//   agent.spawn     adds the goal's limits to a brief that names none, and counts briefs
+//   turn.start      an agent's first turn shows whether the limits reached it
 //   ui.render       the pane
 //
 // A user's mod cannot block a stop through classic.Stop where an organization
@@ -19,10 +21,13 @@
 import type { EngineInterface, Register, Timer } from 'claude-code'
 
 import {
+  BRIEF_MARK,
   COMMANDS,
   OWNER_VERSION,
   brief,
+  briefKind,
   briefing,
+  briefsRow,
   closing,
   cmd,
   decide,
@@ -30,9 +35,13 @@ import {
   fit,
   fmtLeft,
   fmtTokens,
+  goalLimits,
   hash,
   help,
   isTemplateCheck,
+  limitsBlock,
+  limitsReport,
+  limitsSet,
   limitsText,
   newState,
   normalize,
@@ -48,7 +57,7 @@ import {
   templates,
   trackCheck,
 } from './core'
-import type { Decision, Facts, Limits, State } from './core'
+import type { BriefKind, Decision, Facts, GoalLimits, Limits, State } from './core'
 
 type Engine = EngineInterface
 
@@ -73,6 +82,9 @@ type View = {
   blocked: boolean
   now: number
   note: string
+  // The goal's Constraints and Non-goals, for the agent.spawn hook, which
+  // reads no file.
+  limits: GoalLimits
 }
 
 // These start over when the module reloads; everything that must last is in
@@ -95,6 +107,20 @@ let showAll = false
 // The closing messages shown as rows in the transcript, by row id.
 const rows = new Map<string, string>()
 let rowCount = 0
+
+// Agent briefs counted since the last write to state.json, by kind. They are
+// written with the tokens, so the agent.spawn hook writes no file.
+type BriefCounts = Record<BriefKind | 'missed', number>
+const NO_BRIEFS: BriefCounts = { named: 0, added: 0, bare: 0, skipped: 0, missed: 0 }
+let briefs: BriefCounts = { ...NO_BRIEFS }
+// Agents whose brief got the block and whose first turn has not started: that
+// turn's prompt shows whether the block reached them.
+const unchecked = new Set<string>()
+// An agent's first turn may start before its spawn resolves with the agent's
+// id. While a spawn with the block is in flight, the first turn of an agent
+// nobody waits for yet is kept here, with whether its prompt had the block.
+let spawning = 0
+const early = new Map<string, boolean>()
 
 const message = (err: unknown): string => String((err as { message?: unknown } | null)?.message ?? err)
 
@@ -236,6 +262,7 @@ async function refresh($: Engine): Promise<void> {
       blocked: state !== null && (await $.fs.exists(`${place.dir}/BLOCKED.md`).catch(() => false)),
       now,
       note,
+      limits: goalLimits(goal),
     }
     const mine = state !== null && state.owner_version >= OWNER_VERSION
     if (state === null || state.status === 'off' || !mine || (state.status !== 'active' && endSeen)) {
@@ -517,12 +544,63 @@ async function evaluate($: Engine, fromTurn: boolean): Promise<string | null> {
   }
 }
 
-// Add the tokens seen since the last write to a state that is about to be saved.
+// Add the tokens and the agent briefs seen since the last write to a state
+// that is about to be saved.
 function withTokens(s: State): State {
-  if (unsaved === 0) return s
-  const counted = { ...s, tokens: s.tokens + unsaved }
+  const counted = withBriefs({ ...s, tokens: s.tokens + unsaved })
   unsaved = 0
+  briefs = { ...NO_BRIEFS }
   return counted
+}
+
+// A state with the brief counts not yet written added, for what is shown.
+function withBriefs(s: State): State {
+  return {
+    ...s,
+    briefs_named: s.briefs_named + briefs.named,
+    briefs_added: s.briefs_added + briefs.added,
+    briefs_bare: s.briefs_bare + briefs.bare,
+    briefs_skipped: s.briefs_skipped + briefs.skipped,
+    briefs_missed: s.briefs_missed + briefs.missed,
+  }
+}
+
+// What a spawn under the goal becomes: the event to pass on and its kind, or
+// null kind for a spawn this mod leaves alone. Reads the view only.
+function briefSpawn<E extends { prompt: string; resume?: unknown; workflow?: unknown; fork?: boolean }>(
+  e: E,
+): { out: E; kind: BriefKind | null } {
+  const v = view
+  const s = v?.state ?? null
+  // No goal, or one that is off, over or the persist skill's: untouched.
+  if (v === null || s === null || s.status !== 'active' || s.owner_version < OWNER_VERSION) return { out: e, kind: null }
+  const block = limitsBlock(v.limits, v.dir)
+  const kind = briefKind(e, s.brief_limits, block)
+  return { out: kind === 'added' ? { ...e, prompt: `${e.prompt}\n\n${block}` } : e, kind }
+}
+
+// A spawn whose brief got the block resolved: wait for the agent's first turn,
+// or judge it now if that turn already started.
+function awaitFirstTurn(agentId: string | undefined): void {
+  if (agentId === undefined) return
+  const reached = early.get(agentId)
+  if (reached === undefined) unchecked.add(agentId)
+  else if (!reached) briefs.missed += 1
+  early.delete(agentId)
+}
+
+// An agent's turn starts. Its first prompt is its brief as the agent.spawn
+// hooks left it: one persist added to must still carry the block. A run whose
+// steps no hook sees, and a continued turn, start with "": that says nothing
+// about the brief, so the agent is forgotten and nothing is counted.
+function firstTurn(agentId: string, text: string): void {
+  const reached = typeof text !== 'string' || text === '' || text.includes(BRIEF_MARK)
+  if (unchecked.has(agentId)) {
+    unchecked.delete(agentId)
+    if (!reached) briefs.missed += 1
+  } else if (spawning > 0 && !early.has(agentId)) {
+    early.set(agentId, reached)
+  }
 }
 
 const NO_FACTS: Facts = {
@@ -658,7 +736,11 @@ async function setOff($: Engine): Promise<string> {
   const place = await where($)
   const s = place === null ? null : await loadState($, place.dir)
   if (place === null || s === null) return 'no goal for this session'
-  await saveState($, place.dir, { ...s, status: 'off', last_event: 'turned off by the user' })
+  // The counts kept in memory are written now, as an evaluation would: no turn
+  // of a goal that is off is evaluated, and the next goal starts from 0. A goal
+  // that was not running under the mod gets none, as it gets none from evaluate.
+  const live = s.status === 'active' && s.owner_version >= OWNER_VERSION
+  await saveState($, place.dir, { ...(live ? withTokens(s) : s), status: 'off', last_event: 'turned off by the user' })
   stopTimers()
   note = ''
   await refresh($)
@@ -762,6 +844,9 @@ async function arm($: Engine, objective: string, limits: Limits, consent: string
   }
 
   unsaved = 0
+  // A new goal counts its own briefs.
+  briefs = { ...NO_BRIEFS }
+  unchecked.clear()
   note = ''
   endSeen = false
   await ensureTools($)
@@ -798,7 +883,14 @@ async function runCommand($: Engine, args: string, typed: boolean): Promise<stri
         ].join('\n') + tail
       }
       await refresh($)
-      return statusText(s, await nowSecs($), place.dir, view?.blocked ?? false) + tail
+      return statusText(withBriefs(s), await nowSecs($), place.dir, view?.blocked ?? false) + tail
+    }
+    case 'limits': {
+      if (place === null || s === null) return `no goal for this session. Start one with ${cmd()} <objective>`
+      if (parsed.set === undefined) return limitsReport(withBriefs(s))
+      await saveState($, place.dir, { ...s, brief_limits: parsed.set })
+      await refresh($)
+      return limitsSet(parsed.set)
     }
     case 'off':
       return setOff($)
@@ -912,6 +1004,9 @@ export const register: Register = on => {
       endSeen = false
       rows.clear()
       showAll = false
+      briefs = { ...NO_BRIEFS }
+      unchecked.clear()
+      early.clear()
       $.ui.status(undefined)
       $.ui.invalidate('ui.render')
     }
@@ -929,9 +1024,50 @@ export const register: Register = on => {
         endSeen = true
         $.ui.status(undefined)
       }
+    } else {
+      try {
+        firstTurn(e.agentId, e.text)
+      } catch {
+        // The self-check is a count: it never holds an agent's turn.
+      }
     }
     return next(e)
   })
+
+  // Limits in agent briefs. A spawn under an active goal of this mod's is
+  // counted by its kind, and a brief that names no limits gets the goal's
+  // appended. The hook reads only the view refresh() keeps and writes
+  // nothing, so a session with no goal sees no change and no file access.
+  // Whatever fails here, the spawn goes on with its own prompt.
+  on('agent.spawn', async ($, e, next) => {
+    let out = e
+    let kind: BriefKind | null = null
+    try {
+      const got = briefSpawn(e)
+      out = got.out
+      kind = got.kind
+      if (kind !== null) briefs[kind] += 1
+    } catch {
+      out = e
+      kind = null
+    }
+    if (kind !== 'added') return next(out)
+    // The agent's first turn may start at any point until the id is booked,
+    // so the spawn counts as in flight until then, whatever happens.
+    spawning += 1
+    try {
+      const started = await next(out)
+      try {
+        awaitFirstTurn(started.deny === undefined ? started.agentId : undefined)
+      } catch {
+        // The self-check is a count: it never holds a spawn.
+      }
+      return started
+    } finally {
+      spawning -= 1
+      if (spawning === 0) early.clear()
+    }
+  }).catch(($, e, next) => next(e))
 
   on('turn.complete', async ($, e, next) => {
     unsaved += usageTotal(e.usage)
@@ -1081,6 +1217,10 @@ export const register: Register = on => {
           ? `check: exit ${s.last_check_rc}, ${fmtLeft(Math.max(0, v.now - s.last_check_at))} ago`
           : `check: exit ${s.last_check_rc}`
 
+    // One row once any brief was counted: how the briefs carried the limits.
+    const counted = withBriefs(s)
+    const agents = briefsRow(counted)
+    const agentRows = agents === '' ? [] : fit(agents, cols, 1)
     const restRows = resting ? fit(`resting on: ${s.rest_on.join(', ')}`, cols, 2) : []
     const noteRows = v.note !== '' ? fit(v.note, cols, 2) : []
     const objective = v.objective || '(objective not written yet)'
@@ -1110,7 +1250,8 @@ export const register: Register = on => {
     const rowsCapped = (items: string[]): number => items.reduce((n, item) => n + fit(item, cols, 2).length, 0)
     // Rows that are always there: headline, limits, buttons, a blank, the Goal
     // title, a blank, the check title, a blank, the last event and the folder.
-    const share = shares(room - 10 - restRows.length - noteRows.length, {
+    // The agents, rest and note rows are fixed too while they show.
+    const share = shares(room - 10 - agentRows.length - restRows.length - noteRows.length, {
       goal: whole.goal.length,
       out: rowsCapped(out),
       next: rowsCapped(v.next),
@@ -1139,6 +1280,9 @@ export const register: Register = on => {
         <Text dimColor wrap="truncate-end">
           {limits}
         </Text>
+        {agentRows.map(row =>
+          counted.briefs_missed > 0 ? <Text color="yellow">{row}</Text> : <Text dimColor>{row}</Text>,
+        )}
         {restRows.map(row => (
           <Text color="yellow">{row}</Text>
         ))}

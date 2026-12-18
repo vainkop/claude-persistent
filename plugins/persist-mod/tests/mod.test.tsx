@@ -2,7 +2,7 @@
 // stand for Claude Code (files, processes, the clock, the prompt queue).
 import { expect, mock, test } from 'claude-code/testing'
 
-import { OWNER_VERSION, templates } from '../hooks/core'
+import { BRIEF_MARK, OWNER_VERSION, goalLimits, limitsBlock, templates } from '../hooks/core'
 
 const ROOT = '/proj'
 const SID = 'sess-1'
@@ -23,6 +23,10 @@ type Opts = {
   fail?: boolean
   // True where a surface draws rows in the transcript (an interactive terminal).
   rows?: boolean
+  // Something that happens while an agent starts, before its spawn resolves.
+  onSpawn?: (e: any, agentId: string) => Promise<void>
+  // How the engine fails a spawn, when it does: it throws, or refuses it.
+  spawnFails?: 'throw' | 'deny'
 }
 
 // One fake machine: a file map, a check script whose result the test sets,
@@ -45,6 +49,9 @@ function world(on: any, opts: Opts = {}) {
     consents,
     placed,
     status,
+    // Every agent.spawn as it reached the engine, after the mod's hook.
+    spawned: [] as any[],
+    spawnFails: opts.spawnFails as Opts['spawnFails'],
     check: opts.check ?? { rc: 1, out: 'FAIL: 2 tests' },
     agents: opts.agents ?? [],
     checkRuns: 0,
@@ -93,6 +100,14 @@ function world(on: any, opts: Opts = {}) {
     if (e.consent !== undefined) consents.push(e.consent)
     sent.push(e.text)
     return { text: e.text }
+  })
+  on('agent.spawn', async (_: unknown, e: any) => {
+    w.spawned.push(e)
+    if (w.spawnFails === 'throw') throw new Error('the engine failed the spawn')
+    if (w.spawnFails === 'deny') return { deny: 'no' }
+    const agentId = `agent-${w.spawned.length}`
+    await opts.onSpawn?.(e, agentId)
+    return { model: 'claude-test', agentId }
   })
   on('turn.start', (_: unknown, e: any) => ({ turnId: e.turnId }))
   on('turn.complete', () => ({ text: '' }))
@@ -638,7 +653,7 @@ test('/do status and /do check report without a turn', async ($, on) => {
   expect(w.sent).toHaveLength(0)
 
   const help = await persist($, 'help')
-  expect(help.text).toStartWith('v1.0.1: keep this session')
+  expect(help.text).toStartWith('v1.1.0: keep this session')
   expect(help.text).toContain('/do <objective>')
 })
 
@@ -1051,4 +1066,462 @@ test('a pane with room for everything cuts nothing and offers no Show all', asyn
   expect(await ui.find({ type: 'Text', text: /…$/ })).toBeUndefined()
   expect(await ui.find({ key: 'all' })).toBeUndefined()
   await ui.unmount()
+})
+
+// Limits in agent briefs. A GOAL.md that is filled in, and an agent.spawn as
+// the Agent tool raises it.
+const LIMITED = [
+  '# Goal',
+  '',
+  '## Objective',
+  'Make the suite green.',
+  '',
+  '## Acceptance',
+  'npm test exits 0',
+  '',
+  '## Non-goals',
+  '- No new features.',
+  '',
+  '## Constraints',
+  '- Do not touch protected/.',
+  '- No force pushes.',
+  '',
+].join('\n')
+
+const spawnEvent = (prompt: string, over: Record<string, unknown> = {}) => ({
+  tool_use_id: 'toolu_1',
+  prompt,
+  description: 'fix the parser',
+  subagentType: 'general-purpose',
+  provider: { plugin: 'engine', tier: 'core' },
+  parentModel: 'claude-test',
+  background: false,
+  fork: false,
+  ...over,
+})
+
+// Arm a goal, fill in GOAL.md, and let the mod read it again.
+async function limited($: any, w: ReturnType<typeof world>, goal = LIMITED) {
+  await armed($, w)
+  w.files.set(`${DIR}/GOAL.md`, goal)
+  await persist($, 'status')
+}
+
+const counts = (w: ReturnType<typeof world>) => {
+  const s = w.state()
+  return {
+    named: s.briefs_named,
+    added: s.briefs_added,
+    bare: s.briefs_bare,
+    skipped: s.briefs_skipped,
+    missed: s.briefs_missed,
+  }
+}
+
+test("a brief with no Limits: line gets the goal's limits, counted at the next turn end", async ($, on) => {
+  const w = world(on)
+  await limited($, w)
+  const state = w.files.get(`${DIR}/state.json`)
+  const log = w.files.get(`${DIR}/hook.log`)
+
+  const fired = spawnEvent('Fix the parser in src/parse.ts and report the diff.')
+  const got = await $.agent.spawn(fired as any)
+
+  expect(got.agentId).toBe('agent-1')
+  expect(w.spawned).toHaveLength(1)
+  expect(w.spawned[0].prompt).toBe(`${fired.prompt}\n\n${limitsBlock(goalLimits(LIMITED), DIR)}`)
+  expect(w.spawned[0].prompt).toContain(
+    `\n\n---\n${BRIEF_MARK}. They bind you too.\nConstraints:\n- Do not touch protected/.\n- No force pushes.\nOut of scope:\n- No new features.\nThese limit what you change and run`,
+  )
+  // Only the prompt changed.
+  expect({ ...w.spawned[0], prompt: fired.prompt }).toEqual(fired)
+  // The hook writes nothing: the count waits in memory for the turn end.
+  expect(w.files.get(`${DIR}/state.json`)).toBe(state)
+  expect(w.files.get(`${DIR}/hook.log`)).toBe(log)
+
+  await turnEnds($)
+  await w.clock.settle()
+  expect(counts(w)).toEqual({ named: 0, added: 1, bare: 0, skipped: 0, missed: 0 })
+})
+
+test('a brief with a Limits: line goes out as written, counted as named', async ($, on) => {
+  const w = world(on)
+  await limited($, w)
+  const fired = [spawnEvent('Fix the parser.\n- **Limits:** do not touch protected/.'), spawnEvent('Read the logs.\nLimits: none')]
+  for (const e of fired) await $.agent.spawn(e as any)
+  expect(w.spawned).toEqual(fired)
+  await turnEnds($)
+  expect(counts(w)).toEqual({ named: 2, added: 0, bare: 0, skipped: 0, missed: 0 })
+})
+
+test('a resumed agent, a workflow agent, a fork and a brief that has the block are skipped', async ($, on) => {
+  const w = world(on)
+  await limited($, w)
+  const fired = [
+    spawnEvent('carry on', { resume: { agentId: 'agent-9' } }),
+    spawnEvent('Fix the parser.', { workflow: { runId: 'wf_1', agentIndex: 1 } }),
+    spawnEvent('Fix the parser.', { fork: true, subagentType: 'fork' }),
+    spawnEvent(`Fix the parser.\n\n${limitsBlock(goalLimits(LIMITED), DIR)}`),
+  ]
+  for (const e of fired) await $.agent.spawn(e as any)
+  expect(w.spawned).toEqual(fired)
+  await turnEnds($)
+  expect(counts(w)).toEqual({ named: 0, added: 0, bare: 0, skipped: 4, missed: 0 })
+})
+
+test('/do limits off leaves a brief as written, counted as bare; /do limits on adds again', async ($, on) => {
+  const w = world(on)
+  await limited($, w)
+
+  const off = await persist($, 'limits off')
+  expect(off.text).toBe("Adding the goal's limits to agent briefs: off.")
+  expect(w.state().brief_limits).toBe(false)
+  const fired = spawnEvent('Fix the parser.')
+  await $.agent.spawn(fired as any)
+  expect(w.spawned[0]).toEqual(fired)
+
+  const back = await persist($, 'limits on')
+  expect(back.text).toBe("Adding the goal's limits to agent briefs: on.")
+  expect(w.state().brief_limits).toBe(true)
+  await $.agent.spawn(spawnEvent('Fix the lexer.') as any)
+  expect(w.spawned[1].prompt).toContain(BRIEF_MARK)
+
+  await turnEnds($)
+  expect(counts(w)).toEqual({ named: 0, added: 1, bare: 1, skipped: 0, missed: 0 })
+  expect(w.state().brief_limits).toBe(true)
+})
+
+test('/do limits with no goal gives the usual answer', async ($, on) => {
+  const w = world(on)
+  await start($)
+  for (const args of ['limits', 'limits on', 'limits off']) {
+    expect((await persist($, args)).text).toBe('no goal for this session. Start one with /do <objective>')
+  }
+  expect([...w.files.keys()]).toHaveLength(0)
+})
+
+test('a GOAL.md that is still the template adds nothing, counted as bare', async ($, on) => {
+  const w = world(on)
+  await armed($, w)
+  await persist($, 'status')
+  const fired = spawnEvent('Fix the parser.')
+  await $.agent.spawn(fired as any)
+  expect(w.spawned[0]).toEqual(fired)
+  await turnEnds($)
+  expect(counts(w)).toEqual({ named: 0, added: 0, bare: 1, skipped: 0, missed: 0 })
+})
+
+test('with no goal the spawn passes untouched and nothing is written', async ($, on) => {
+  const w = world(on)
+  await start($)
+  const fired = spawnEvent('Fix the parser.')
+  const got = await $.agent.spawn(fired as any)
+  expect(got).toEqual({ model: 'claude-test', agentId: 'agent-1' })
+  expect(w.spawned[0]).toEqual(fired)
+  expect([...w.files.keys()]).toHaveLength(0)
+})
+
+test('a goal that is off is not touched, and nothing is counted for it', async ($, on) => {
+  const w = world(on)
+  await limited($, w)
+  await persist($, 'off')
+  const state = w.files.get(`${DIR}/state.json`)
+  const fired = spawnEvent('Fix the parser.')
+  await $.agent.spawn(fired as any)
+  expect(w.spawned[0]).toEqual(fired)
+  expect(w.files.get(`${DIR}/state.json`)).toBe(state)
+
+  await persist($, 'continue')
+  await turnEnds($)
+  expect(counts(w)).toEqual({ named: 0, added: 0, bare: 0, skipped: 0, missed: 0 })
+})
+
+test('a goal that was met is not touched', async ($, on) => {
+  const w = world(on, { check: { rc: 0, out: 'ok' } })
+  await armed($, w)
+  w.files.set(`${DIR}/GOAL.md`, LIMITED)
+  await turnEnds($)
+  expect(w.state().status).toBe('met')
+  const state = w.files.get(`${DIR}/state.json`)
+  const fired = spawnEvent('Fix the parser.')
+  await $.agent.spawn(fired as any)
+  expect(w.spawned[0]).toEqual(fired)
+  expect(w.files.get(`${DIR}/state.json`)).toBe(state)
+})
+
+test('a goal the persist skill owns is not touched, and nothing is counted for it', async ($, on) => {
+  const w = world(on)
+  await limited($, w)
+  w.setState({ owner_version: 10000 })
+  await persist($, 'status')
+  const state = w.files.get(`${DIR}/state.json`)
+  const fired = spawnEvent('Fix the parser.')
+  await $.agent.spawn(fired as any)
+  expect(w.spawned[0]).toEqual(fired)
+  expect(w.files.get(`${DIR}/state.json`)).toBe(state)
+
+  // Handed over, the goal's counts start from what was counted while it was the skill's: nothing.
+  await persist($, 'continue')
+  await turnEnds($)
+  expect(counts(w)).toEqual({ named: 0, added: 0, bare: 0, skipped: 0, missed: 0 })
+})
+
+test('a new goal starts the counts at 0', async ($, on) => {
+  const w = world(on)
+  await limited($, w)
+  await $.agent.spawn(spawnEvent('Fix the parser.') as any)
+  await turnEnds($)
+  expect(counts(w).added).toBe(1)
+  await $.agent.spawn(spawnEvent('Fix the lexer.') as any)
+
+  await persist($, 'off')
+  await persist($, 'a second goal')
+  expect(counts(w)).toEqual({ named: 0, added: 0, bare: 0, skipped: 0, missed: 0 })
+  await turnEnds($)
+  expect(counts(w)).toEqual({ named: 0, added: 0, bare: 0, skipped: 0, missed: 0 })
+})
+
+test('self-check: an added brief that reaches its agent without the block counts one missed', async ($, on) => {
+  const w = world(on)
+  await limited($, w)
+
+  const first = await $.agent.spawn(spawnEvent('Fix the parser.') as any)
+  // The first agent starts with a prompt that lost the block on the way.
+  await $.turn.start({ turnId: 's1', text: 'Fix the parser.', agentId: first.agentId })
+  const second = await $.agent.spawn(spawnEvent('Fix the lexer.') as any)
+  await $.turn.start({ turnId: 's2', text: w.spawned[1].prompt, agentId: second.agentId })
+  // Later turns of either agent are not looked at again.
+  await $.turn.start({ turnId: 's3', text: 'a message from the lead', agentId: first.agentId })
+  await $.turn.start({ turnId: 's4', text: 'a message from the lead', agentId: second.agentId })
+  // An agent whose brief named its limits is not looked at.
+  const third = await $.agent.spawn(spawnEvent('Fix the docs.\nLimits: none') as any)
+  await $.turn.start({ turnId: 's5', text: 'something else', agentId: third.agentId })
+
+  await turnEnds($)
+  expect(counts(w)).toEqual({ named: 1, added: 2, bare: 0, skipped: 0, missed: 1 })
+})
+
+test('self-check: an agent whose first turn starts before its spawn resolves is checked on that turn', async ($, on) => {
+  let lose = false
+  const w = world(on, {
+    onSpawn: async (e, agentId) => {
+      await $.turn.start({ turnId: `early-${agentId}`, text: lose ? 'Fix the lexer.' : e.prompt, agentId })
+    },
+  })
+  await limited($, w)
+
+  const first = await $.agent.spawn(spawnEvent('Fix the parser.') as any)
+  // A message that wakes it later carries no block, and is not its first turn.
+  await $.turn.start({ turnId: 's2', text: 'a message from the lead', agentId: first.agentId })
+  await turnEnds($)
+  expect(counts(w)).toEqual({ named: 0, added: 1, bare: 0, skipped: 0, missed: 0 })
+
+  // An early first turn that lost the block is counted.
+  lose = true
+  await $.agent.spawn(spawnEvent('Fix the lexer.') as any)
+  await turnEnds($)
+  expect(counts(w)).toEqual({ named: 0, added: 2, bare: 0, skipped: 0, missed: 1 })
+})
+
+test('/do status, /do limits and the pane show the counts once a spawn was counted', async ($, on) => {
+  const w = world(on)
+  await limited($, w)
+  const none = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await none.find({ type: 'Text', text: /^briefs: / })).toBeUndefined()
+  await none.unmount()
+  expect((await persist($, 'status')).text.includes('briefs:')).toBe(false)
+  expect((await persist($, 'limits')).text).toBe("Adding the goal's limits to agent briefs: on.\nNo brief counted yet.")
+
+  await $.agent.spawn(spawnEvent('Fix the parser.\nLimits: none') as any)
+  const added = await $.agent.spawn(spawnEvent('Fix the lexer.') as any)
+  await $.agent.spawn(spawnEvent('Fix the docs.', { fork: true }) as any)
+
+  // Before a turn end the counts are in memory, and shown all the same.
+  const status = await persist($, 'status')
+  expect(status.text).toContain('\nbriefs:     3: 1 named limits, 1 got them from persist, 1 skipped\n')
+  expect(status.text.includes('WARNING')).toBe(false)
+  expect((await persist($, 'limits')).text).toBe(
+    "Adding the goal's limits to agent briefs: on.\n3 briefs: 1 named limits, 1 got them from persist, 1 skipped",
+  )
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /^briefs: / }))?.text).toBe('briefs: 1 named limits · 1 added · 1 skipped')
+  await ui.unmount()
+
+  await $.turn.start({ turnId: 's1', text: 'Fix the lexer.', agentId: added.agentId })
+  await turnEnds($)
+  // Written once, shown once.
+  expect(counts(w)).toEqual({ named: 1, added: 1, bare: 0, skipped: 1, missed: 1 })
+  const after = await persist($, 'status')
+  expect(after.text).toContain(
+    '\nbriefs:     3: 1 named limits, 1 got them from persist, 1 skipped\nWARNING: 1 brief(s) did not reach the agent as persist wrote them\n',
+  )
+  const ui2 = await $.ui.mount({ ...PANE, surface: 'terminal', props: { ...PANE.props, bodyColumns: 70 } })
+  expect((await ui2.find({ type: 'Text', text: /^briefs: / }))?.text).toBe('briefs: 1 named limits · 1 added · 1 missed · 1 skipped')
+  await ui2.unmount()
+  // A narrow pane cuts the row at its width, and keeps the missed count.
+  const ui3 = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const row = (await ui3.find({ type: 'Text', text: /^briefs: / }))?.text ?? ''
+  expect(row).toStartWith('briefs: 1 named limits · 1 added · 1 missed')
+  expect(row.length <= 47).toBe(true)
+  await ui3.unmount()
+})
+
+test('the pane still fits its room with the briefs row', async ($, on) => {
+  // Every line of output and every list item takes one row, so the parts that
+  // grow fill every row they are given and a row not counted would overflow.
+  const w = world(on, { check: { rc: 1, out: Array.from({ length: 30 }, (_, i) => `FAIL check line ${i}`).join('\n') } })
+  await limited($, w, `${LIMITED}\n## Objective\n${'A very long objective sentence that goes on. '.repeat(40)}\n`)
+  w.files.set(
+    `${DIR}/PROGRESS.md`,
+    `# Progress\n\n## Done\n${Array.from({ length: 30 }, (_, i) => `- done item ${i}`).join('\n')}\n\n## Next\n${Array.from({ length: 30 }, (_, i) => `- next item ${i}`).join('\n')}\n`,
+  )
+  await $.agent.spawn(spawnEvent('Fix the parser.\nLimits: none') as any)
+  await $.agent.spawn(spawnEvent('Fix the lexer.') as any)
+  await turnEnds($)
+  await w.clock.settle()
+
+  const texts = (node: any): string[] =>
+    node == null || typeof node !== 'object'
+      ? []
+      : [...(node.type === 'Text' ? [(node.children ?? []).join('')] : []), ...(node.children ?? []).flatMap(texts)]
+
+  for (const [bodyColumns, bodyRows] of [[48, 30], [70, 44], [30, 18]] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface: 'terminal', props: { ...PANE.props, bodyColumns, scroll: { offset: 0, bodyRows } } })
+    const rows = texts(await ui.drawn())
+    const at = rows.findIndex(row => row.startsWith('briefs: '))
+    // Under the limits row, one row, no wider than the pane.
+    expect(at).toBe(2)
+    expect(rows[at]!.length <= bodyColumns - 1).toBe(true)
+    // The rows of text and the row of buttons fill the room and stay inside it.
+    expect(rows.length + 1).toBe(bodyRows)
+    expect(rows.some(row => row.endsWith('…'))).toBe(true)
+    await ui.unmount()
+  }
+})
+
+for (const fails of ['throw', 'deny'] as const) {
+  test(`a spawn the engine ${fails === 'throw' ? 'fails' : 'refuses'} went beneath once, and leaves nothing waiting`, async ($, on) => {
+    const w = world(on, { spawnFails: fails })
+    await limited($, w)
+    const fired = spawnEvent('Fix the parser.')
+    const got = await $.agent.spawn(fired as any).then(
+      result => result,
+      (err: unknown) => ({ failed: String(err) }),
+    )
+    if (fails === 'deny') expect(got).toEqual({ deny: 'no' })
+    else expect('failed' in got).toBe(true)
+    // The hook passed the brief beneath once, with the block.
+    expect(w.spawned).toHaveLength(1)
+    expect(w.spawned[0].prompt).toBe(`${fired.prompt}\n\n${limitsBlock(goalLimits(LIMITED), DIR)}`)
+
+    // Nothing is left in flight: a first turn that starts now, with no block,
+    // is no one's, even when a later spawn's agent gets the same id.
+    w.spawnFails = undefined
+    await $.turn.start({ turnId: 's1', text: 'an unrelated agent', agentId: 'agent-2' })
+    const later = await $.agent.spawn(spawnEvent('Fix the lexer.') as any)
+    expect(later.agentId).toBe('agent-2')
+    await $.turn.start({ turnId: 's2', text: w.spawned[1].prompt, agentId: 'agent-2' })
+    await turnEnds($)
+    // Counted when the hook decided, before the engine answered.
+    expect(counts(w)).toEqual({ named: 0, added: 2, bare: 0, skipped: 0, missed: 0 })
+  })
+}
+
+test('a spawn while check.sh runs keeps its count', async ($, on) => {
+  let act = () => {}
+  const w = world(on, { duringCheck: () => act() })
+  await limited($, w)
+  let spawned: Promise<unknown> = Promise.resolve()
+  act = () => {
+    spawned = $.agent.spawn(spawnEvent('Fix the parser.\nLimits: none') as any)
+  }
+  await turnEnds($)
+  await spawned
+  act = () => {}
+  await w.clock.settle()
+  expect(w.spawned).toHaveLength(1)
+  await turnEnds($)
+  expect(counts(w)).toEqual({ named: 1, added: 0, bare: 0, skipped: 0, missed: 0 })
+})
+
+test('/do off writes the counts not yet written', async ($, on) => {
+  const w = world(on)
+  await limited($, w)
+  await $.agent.spawn(spawnEvent('Fix the parser.\nLimits: none') as any)
+  await $.agent.spawn(spawnEvent('Fix the lexer.') as any)
+  await persist($, 'off')
+  expect(w.state().status).toBe('off')
+  expect(counts(w)).toEqual({ named: 1, added: 1, bare: 0, skipped: 0, missed: 0 })
+  // Written once: going on and ending a turn adds nothing more.
+  await persist($, 'continue')
+  await turnEnds($)
+  expect(counts(w)).toEqual({ named: 1, added: 1, bare: 0, skipped: 0, missed: 0 })
+})
+
+test('/clear drops the counts not yet written and the agents waiting for their first turn', async ($, on) => {
+  const w = world(on)
+  await limited($, w)
+  const got = await $.agent.spawn(spawnEvent('Fix the parser.') as any)
+  await $.session.end({ reason: 'clear', sessionId: SID, resume: { id: SID } })
+  // The old session's agent starts without the block: nobody counts it.
+  await $.turn.start({ turnId: 's1', text: 'Fix the parser.', agentId: got.agentId })
+  await turnEnds($)
+  expect(counts(w)).toEqual({ named: 0, added: 0, bare: 0, skipped: 0, missed: 0 })
+})
+
+test('self-check: a first turn with no text counts no miss, and the agent is forgotten', async ($, on) => {
+  const w = world(on)
+  await limited($, w)
+  const got = await $.agent.spawn(spawnEvent('Fix the parser.') as any)
+  // A run whose steps no hook sees starts with "".
+  await $.turn.start({ turnId: 's1', text: '', agentId: got.agentId })
+  await $.turn.start({ turnId: 's2', text: 'a message from the lead', agentId: got.agentId })
+  await turnEnds($)
+  expect(counts(w)).toEqual({ named: 0, added: 1, bare: 0, skipped: 0, missed: 0 })
+})
+
+test('self-check: an early first turn with no text counts no miss', async ($, on) => {
+  const w = world(on, {
+    onSpawn: async (_e, agentId) => {
+      await $.turn.start({ turnId: `early-${agentId}`, text: '', agentId })
+    },
+  })
+  await limited($, w)
+  const got = await $.agent.spawn(spawnEvent('Fix the parser.') as any)
+  await $.turn.start({ turnId: 's2', text: 'a message from the lead', agentId: got.agentId })
+  await turnEnds($)
+  expect(counts(w)).toEqual({ named: 0, added: 1, bare: 0, skipped: 0, missed: 0 })
+})
+
+test('a goal armed before 1.1.0 keeps adding off until /do limits on, and still counts', async ($, on) => {
+  const w = world(on)
+  await limited($, w)
+  // As an earlier version left it: no brief fields at all.
+  const old = w.state()
+  for (const key of Object.keys(old).filter(key => key.startsWith('brief'))) delete old[key]
+  w.files.set(`${DIR}/state.json`, JSON.stringify(old))
+  await persist($, 'status')
+
+  const fired = spawnEvent('Fix the parser.')
+  await $.agent.spawn(fired as any)
+  expect(w.spawned[0]).toEqual(fired)
+  await $.agent.spawn(spawnEvent('Read the logs.\nLimits: none') as any)
+  expect((await persist($, 'limits')).text).toStartWith("Adding the goal's limits to agent briefs: off.\n")
+  await turnEnds($)
+  expect(counts(w)).toEqual({ named: 1, added: 0, bare: 1, skipped: 0, missed: 0 })
+  expect(w.state().brief_limits).toBe(false)
+
+  expect((await persist($, 'limits on')).text).toBe("Adding the goal's limits to agent briefs: on.")
+  await $.agent.spawn(spawnEvent('Fix the lexer.') as any)
+  expect(w.spawned[2].prompt).toBe(`Fix the lexer.\n\n${limitsBlock(goalLimits(LIMITED), DIR)}`)
+  await turnEnds($)
+  expect(counts(w)).toEqual({ named: 1, added: 1, bare: 1, skipped: 0, missed: 0 })
+  expect(w.state().brief_limits).toBe(true)
+})
+
+test('a goal armed now has adding on', async ($, on) => {
+  const w = world(on)
+  await armed($, w)
+  expect(w.state().brief_limits).toBe(true)
+  expect((await persist($, 'limits')).text).toStartWith("Adding the goal's limits to agent briefs: on.\n")
 })

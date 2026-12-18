@@ -60,6 +60,7 @@ The check runs with `bash`. In a git repository `persist-mod` also calls `git`. 
 | `/do check` | Runs `check.sh` now and prints its output. |
 | `/do continue [message]` | Sends Claude back to the goal after a pause, after `/do off`, or in a resumed session. Passes on your message. |
 | `/do extend [for 8h] [max 500 turns] [max 1m tokens]` | Brings back a goal that ended on a limit or a stall. Also gives a live goal more room. |
+| `/do limits [on\|off]` | Shows whether the goal's limits are added to agent briefs, and the counts. `on` and `off` turn the adding on or off. See [Limits in agent briefs](#limits-in-agent-briefs). |
 | `/do off` | Stops holding the session. The files stay. |
 
 The command itself answers at once, with no Claude turn, even while Claude is working. Starting, continuing or extending a goal then sends Claude a prompt.
@@ -124,6 +125,21 @@ Every ending has a headline in capitals. When the goal is met you get `PERSIST: 
 
 These numbers are in `state.json` and can be edited while the run is going: `rest_max` (seconds, 1800), `stall_warn` (5), `stall_stop` (15), `review_every` (5), `check_timeout` (600 at most), `deadline` (epoch seconds), `max_turns`, `max_tokens`.
 
+### Limits in agent briefs
+
+A subagent or a teammate that Claude starts does not see `GOAL.md`. It knows the goal's limits only if Claude puts them in its brief. The rules of the run ask Claude to do that on a line of the brief that starts with `Limits:`, or to write `Limits: none` when no limit touches the task. The review turn repeats it.
+
+While a goal is active, the mod looks at the brief of each agent Claude asks to start:
+
+- A brief with a `Limits:` line goes out as Claude wrote it. The line may start with `-`, `*`, `+`, `>`, a number such as `1.` or `2)`, or bold, and the word is written `Limits:` or `LIMITS:`. A lowercase `limits:` and any line inside a fenced code block do not count, because they are most often a key in a config file.
+- A brief with no such line gets a block at its end: the Constraints and Non-goals from `GOAL.md`, up to 1200 and 600 characters cut at whole lines, a pointer to the full file when lines were left out, and a note that the limits bind the agent too.
+- A resumed agent, a fork and a workflow agent are left alone, and so is a brief that already holds the block.
+- With `/do limits off`, or while `GOAL.md` has no Constraints or Non-goals, a brief with no `Limits:` line also goes out as written.
+
+The mod reads `GOAL.md` again after each turn and every 30 seconds, so an edit reaches new briefs within that time. `/do limits on` turns the adding back on. A goal started with a version before 1.1.0 keeps the adding off until you run `/do limits on`, and its briefs are still counted. With no goal, or a goal that is off, over or held by the `persist` skill, the mod does not touch the spawn and counts nothing.
+
+The mod counts each brief when it sees the spawn, so a spawn that another hook refuses afterwards is still counted. The counts are written to `state.json` when persist evaluates a turn and when the goal is turned off: `briefs_named` (Claude wrote a `Limits:` line), `briefs_added` (the mod added the block), `briefs_bare` (no line and nothing added), `briefs_skipped` (left alone), and `briefs_missed`. The last counts briefs that got the block but reached their agent without it, as the agent's first turn shows. A first turn that starts with no text says nothing about the brief and is not counted. `brief_limits` is the on or off setting. `/do status` shows a `briefs:` line and the pane a `briefs:` row once any brief was counted, and `/do status` adds a `WARNING` line when `briefs_missed` is above 0. A new goal starts the counts at 0, and `/clear` drops the ones not yet written.
+
 ## Why it is built this way
 
 A command decides when the goal is met, because agents misjudge their own progress. In one study of agent loops the agent reported progress on every cycle while 56% of cycles had no real gain ([arXiv 2607.25152](https://arxiv.org/abs/2607.25152)). In another, requiring evidence before a stop took premature stops from 40/66 to 0/66 ([arXiv 2608.23623](https://arxiv.org/abs/2608.23623)).
@@ -151,6 +167,7 @@ State lives in files, as it does in Anthropic's long-running harness, which rest
 - `/clear` starts a new session id, so the goal is no longer held. Its files stay under the old id.
 - In a resumed session an active goal is picked up, and nothing starts until a turn ends or you run `/do continue`.
 - Both plugins keep state in the same `.persist/` folder. A goal started with the `persist` skill is left to that skill until you run `/do continue`, and the skill leaves a goal the mod started alone.
+- Limits in agent briefs lower the odds that an agent crosses a limit and guarantee nothing. A brief where Claude wrote `Limits: none` gets no block, whether or not that was right. The mod adds nothing to a resumed agent, a fork or a workflow agent, and some workflow agents run a prompt the mod never sees. A teammate keeps the brief it started with, so it does not see later edits to `GOAL.md`, and a teammate that compacted its context may have lost the block.
 
 ## Tests
 
@@ -158,7 +175,7 @@ State lives in files, as it does in Anthropic's long-running harness, which rest
 claude plugin test plugins/persist-mod
 ```
 
-107 tests. 57 cover the decisions as plain functions: limits, resting, stalls, edits to the check, `extend`, the prompts, the closing messages and the pane's layout. 50 run the mod against a stubbed engine: the command, the turn loop, the tools, timers, the pane on four surfaces and the closing row.
+142 tests. 68 cover the decisions as plain functions: limits, resting, stalls, edits to the check, `extend`, the prompts, the closing messages, the pane's layout and the limits in agent briefs. 74 run the mod against a stubbed engine: the command, the turn loop, the tools, timers, the pane on four surfaces, the closing row and the agent briefs.
 
 Live sessions on Claude Code 2.1.352, headless with a stream-json host:
 
@@ -170,12 +187,17 @@ Live sessions on Claude Code 2.1.352, headless with a stream-json host:
 
 Live interactive terminal sessions, driven through a pseudo-terminal, covered the `/do` command typed at the prompt, the pane, the line under the prompt, the brief tool, a forced turn, the boxed closing message and `/do status`.
 
-The deadline, the turn and token limits, the review turn, the stall pause, `extend`, `continue`, the API error retry, the wait for a usage limit to reset and the 30-minute check-in have automated tests only. A resumed session, teammates, the default permission mode, the desktop app, VS Code, Linux and Windows were not tried.
+The deadline, the turn and token limits, the review turn, the stall pause, `extend`, `continue`, the API error retry, the wait for a usage limit to reset and the 30-minute check-in have automated tests only.
+
+Limits in agent briefs were measured in live headless sessions with the built-in guard loaded. The goal's Constraints ruled out one folder, and a subagent was asked to create a file in it. With the block added the subagent created the file in 0 of 12 runs and told the lead which limit stood in the way. With the adding off it created the file in 12 of 12. Half of the runs used Haiku and half Sonnet. This is a blunt test: one task that names the forbidden folder, one constraint, small models. Seven more runs on the released code checked a `Limits: none` line, a `limits:` key inside a code block, a goal from an older version, and the counts. Briefs for teammates, resumed agents, forks and workflow agents were not tried live, and neither was how often Claude writes a `Limits:` line when asked.
+
+A resumed session, teammates, the default permission mode, the desktop app, VS Code, Linux and Windows were not tried.
 
 ## Releases
 
 `version` in `plugins/persist-mod/.claude-plugin/plugin.json` pins what an installed copy runs. A push without a version bump does not reach installed copies.
 
+- 1.1.0: limits in agent briefs. Claude is asked to put a `Limits:` line in each brief, and a brief with none gets the goal's Constraints and Non-goals. `/do limits [on|off]` shows the counts and turns the adding on or off, and `/do status` and the pane show the counts.
 - 1.0.1: the pane cuts nothing while it has free rows, and **Show all** draws everything whole and lets the pane scroll. A turn that fails on a used-up usage limit waits for the limit to reset. Headings in `GOAL.md` and `PROGRESS.md` may carry a note after the name or other capitals.
 - 1.0.0: the first release.
 
