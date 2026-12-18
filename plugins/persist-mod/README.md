@@ -73,7 +73,7 @@ To stop a run by hand, press `Esc` and then run `/do off`. After `Esc`, Claude C
 ### What you see
 
 - A line under the prompt, for example `persist-mod: active · turn 3/1000 · 22h 10m left · check exit 1`.
-- A pane with the limits, buttons to run the check, turn the goal off, continue or extend, then the objective, the end of the last check output, and the Next and Done lists from `PROGRESS.md`. Its text is wrapped and cut to fit the pane. `/do` opens it.
+- A pane with the limits, buttons to run the check, turn the goal off, continue or extend, then the objective, the end of the last check output, and the Next and Done lists from `PROGRESS.md`. Its text is wrapped to the pane's width and fitted to its height, and what does not fit ends in `…`. **Show all** draws everything whole: give the pane the keyboard (click it, or press Ctrl+X then Tab), press `a`, and scroll with the arrow or page keys. `a` again goes back. `/do` opens the pane.
 - Each time the check fails at the end of a turn, a prompt marked as coming from the persist-mod plugin, with the check output.
 - When a run ends or pauses, a boxed message in the transcript with a headline in capitals, a toast, and a notification through your terminal's notification channel if you have one set.
 
@@ -96,7 +96,7 @@ State is in `<project>/.persist/<session-id>/`:
 | `GOAL.md` | Objective, Acceptance, Non-goals, Constraints. Edit it to steer. Keep the four headings: the mod reads them by name. |
 | `check.sh` | The acceptance check. Exit 0 means the goal is met. Runs from the project root. |
 | `check.armed.sh` | The first version of `check.sh` the mod saw. Compare it with `check.sh` to see what changed. |
-| `PROGRESS.md` | Done, Next, Assumptions, Dead ends, Goal changes. |
+| `PROGRESS.md` | Done, Next, Assumptions, Dead ends, Goal changes. A heading may carry a note after its name, as in `## Next (20:05Z)`. |
 | `state.json` | Status, deadline, limits, counters, and the last closing message. |
 | `hook.log` | One line per decision: time, decision, turn, check exit code, the background agents that were working. |
 | `BLOCKED.md` | Written by Claude when it needs you. Becomes `BLOCKED.last.md` once the mod has seen it. |
@@ -112,7 +112,7 @@ Each time a turn ends, the mod goes through these steps in order:
 5. The check output, `PROGRESS.md` and the working tree have not changed for 15 forced turns in a row: mark the goal `stalled` and stop. A warning goes to Claude at 5.
 6. Otherwise send Claude back with the last 40 lines of the check output.
 
-A turn that ends on an API error is retried after 2 minutes, then 5, 15, 30 and 60 minutes twice, and after the seventh error in a row the run pauses. A turn the model refused pauses the run at once. A turn you interrupted is left alone.
+A turn that ends on an API error is retried after 2 minutes, then 5, 15, 30 and 60 minutes twice, and after the seventh error in a row the run pauses. When the error comes with a usage window that is used up (the five-hour or the weekly one), the mod waits until that window resets and then goes on, and counts no error. A turn the model refused pauses the run at once. A turn you interrupted is left alone.
 
 The prompt that sends Claude back holds:
 
@@ -130,7 +130,7 @@ A command decides when the goal is met, because agents misjudge their own progre
 
 The limits are read back in the prompt itself. "Keep going" pressure raised rule violations from 32.2% to 43.6% across 12 models, and rules stated in the conversation were broken far less often than rules left in a document ([Unfinished-Bench](https://arxiv.org/html/2611.17460v1)). The brief also tells Claude that the goal never outranks its limits.
 
-The full goal comes back only on the first, review, changed-goal and check-in turns. A reminder on every turn turns into noise, and agents start looping on it ([arXiv 2603.05344](https://arxiv.org/html/2603.05344v2)).
+The full goal comes back only on the first, review, changed-goal and check-in turns. A reminder on every turn becomes noise that the model learns to ignore ([arXiv 2603.05344](https://arxiv.org/html/2603.05344v2)).
 
 A run with no progress is paused. Runaway token spend is a common complaint about agent loops, and a review of the practitioner literature found no systematic evidence for the benefits people claim ([arXiv 2608.21884](https://arxiv.org/abs/2608.21884)).
 
@@ -158,7 +158,7 @@ State lives in files, as it does in Anthropic's long-running harness, which rest
 claude plugin test plugins/persist-mod
 ```
 
-101 tests. 55 cover the decisions as plain functions: limits, resting, stalls, edits to the check, `extend`, the prompts, the closing messages and the pane's layout. 46 run the mod against a stubbed engine: the command, the turn loop, the tools, timers, the pane on four surfaces and the closing row.
+107 tests. 57 cover the decisions as plain functions: limits, resting, stalls, edits to the check, `extend`, the prompts, the closing messages and the pane's layout. 50 run the mod against a stubbed engine: the command, the turn loop, the tools, timers, the pane on four surfaces and the closing row.
 
 Live sessions on Claude Code 2.1.352, headless with a stream-json host:
 
@@ -170,13 +170,14 @@ Live sessions on Claude Code 2.1.352, headless with a stream-json host:
 
 Live interactive terminal sessions, driven through a pseudo-terminal, covered the `/do` command typed at the prompt, the pane, the line under the prompt, the brief tool, a forced turn, the boxed closing message and `/do status`.
 
-The deadline, the turn and token limits, the review turn, the stall pause, `extend`, `continue`, the API error retry and the 30-minute check-in have automated tests only. A resumed session, teammates, the default permission mode, the desktop app, VS Code, Linux and Windows were not tried.
+The deadline, the turn and token limits, the review turn, the stall pause, `extend`, `continue`, the API error retry, the wait for a usage limit to reset and the 30-minute check-in have automated tests only. A resumed session, teammates, the default permission mode, the desktop app, VS Code, Linux and Windows were not tried.
 
 ## Releases
 
 `version` in `plugins/persist-mod/.claude-plugin/plugin.json` pins what an installed copy runs. A push without a version bump does not reach installed copies.
 
-1.0.0 is the first release.
+- 1.0.1: the pane cuts nothing while it has free rows, and **Show all** draws everything whole and lets the pane scroll. A turn that fails on a used-up usage limit waits for the limit to reset. Headings in `GOAL.md` and `PROGRESS.md` may carry a note after the name or other capitals.
+- 1.0.0: the first release.
 
 ## Remove
 

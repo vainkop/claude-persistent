@@ -10,6 +10,8 @@ const DIR = `${ROOT}/.persist/${SID}`
 const T0 = 1_800_000_000_000
 
 type Opts = {
+  // The usage windows the session reports.
+  limits?: { kind: string; percentUsed: number; resetsAt?: string }[]
   // Something that happens while check.sh is running.
   duringCheck?: () => void
   // Why this session draws no pane, when it draws none.
@@ -66,6 +68,7 @@ function world(on: any, opts: Opts = {}) {
   })
   on('tool.register', () => ({ value: undefined }))
   on('agent.list', () => ({ value: w.agents }))
+  on('session.usage', () => ({ value: { startedAt: 0, context: {}, rateLimits: opts.limits ?? [] } }))
   on('fs.exists', (_: unknown, e: any) => ({ value: files.has(e.path) }))
   on('fs.read', (_: unknown, e: any) => (files.has(e.path) ? { value: files.get(e.path) } : { deny: 'ENOENT' }))
   on('fs.write', (_: unknown, e: any) => {
@@ -635,7 +638,7 @@ test('/do status and /do check report without a turn', async ($, on) => {
   expect(w.sent).toHaveLength(0)
 
   const help = await persist($, 'help')
-  expect(help.text).toStartWith('v1.0.0: keep this session')
+  expect(help.text).toStartWith('v1.0.1: keep this session')
   expect(help.text).toContain('/do <objective>')
 })
 
@@ -941,6 +944,111 @@ test('the pane fits its room: long text is wrapped and capped, the buttons stay'
     expect(rows.length + 1 <= bodyRows).toBe(true)
     // The check output shown is its end, where the verdict is.
     expect(rows.some(row => row.startsWith('FAIL check line 29'))).toBe(true)
+    // What was cut can be asked for.
+    expect(await ui.find({ key: 'all' })).toBeDefined()
+    expect(await ui.find({ key: 'fit' })).toBeUndefined()
     await ui.unmount()
   }
+})
+
+test('a used-up usage limit is waited out until it resets, with no error counted', async ($, on) => {
+  const resetsAt = new Date(T0 + 3 * 3600 * 1000).toISOString()
+  const w = world(on, {
+    limits: [
+      { kind: 'seven_day', percentUsed: 97 },
+      { kind: 'five_hour', percentUsed: 100, resetsAt },
+    ],
+  })
+  await armed($, w, 'make the suite green for 12h')
+  w.sent.length = 0
+
+  const failed = await turnEnds($, { reason: 'error', answer: '' })
+  expect(failed.text).toBe('')
+  expect(w.state().errors).toBe(0)
+  expect(w.state().last_event).toStartWith('usage limit reached (five_hour), waiting until ')
+  expect(w.status[w.status.length - 1]).toContain('usage limit (five_hour), back at')
+  expect(w.files.get(`${DIR}/hook.log`)).toContain(' limit-wait ')
+
+  // Nothing is sent while the window is closed, well past the error backoff.
+  await w.clock.advance(3 * 3600 * 1000 - 61 * 1000)
+  expect(w.sent).toHaveLength(0)
+  // A minute after the reset the run goes on.
+  await w.clock.advance(3 * 60 * 1000)
+  await w.clock.settle()
+  expect(w.sent).toHaveLength(1)
+  expect(w.sent[0]).toStartWith('persist: goal not met.')
+})
+
+test('an error with no usage window used up keeps the retry backoff', async ($, on) => {
+  const w = world(on, { limits: [{ kind: 'five_hour', percentUsed: 64, resetsAt: new Date(T0 + 3600 * 1000).toISOString() }] })
+  await armed($, w)
+  w.sent.length = 0
+  await turnEnds($, { reason: 'error', answer: '' })
+  expect(w.state().errors).toBe(1)
+  await w.clock.advance(120 * 1000)
+  await w.clock.settle()
+  expect(w.sent).toHaveLength(1)
+})
+
+test('Show all draws every part whole, and Fit goes back', async ($, on) => {
+  const w = world(on, { check: { rc: 1, out: Array.from({ length: 10 }, (_, i) => `FAIL check line ${i} ${'x'.repeat(70)}`).join('\n') } })
+  await armed($, w)
+  const sentence = 'A very long objective sentence that goes on. '
+  w.files.set(`${DIR}/GOAL.md`, `# Goal\n\n## Objective\n${sentence.repeat(40)}THE-END\n`)
+  w.files.set(
+    `${DIR}/PROGRESS.md`,
+    `# Progress\n\n## Done\n${Array.from({ length: 12 }, (_, i) => `- done item ${i} ${'y'.repeat(90)}`).join('\n')}\n\n## Next\n${Array.from({ length: 12 }, (_, i) => `- next item ${i} ${'z'.repeat(90)}`).join('\n')}\n`,
+  )
+  await turnEnds($)
+  await w.clock.settle()
+
+  const texts = (node: any): string[] =>
+    node == null || typeof node !== 'object'
+      ? []
+      : [...(node.type === 'Text' ? [(node.children ?? []).join('')] : []), ...(node.children ?? []).flatMap(texts)]
+  const bodyColumns = 60
+  const bodyRows = 30
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal', props: { ...PANE.props, bodyColumns, scroll: { offset: 0, bodyRows } } })
+
+  const fitted = texts(await ui.drawn())
+  expect(fitted.some(row => row.includes('THE-END'))).toBe(false)
+  expect(fitted.includes('- done item 0')).toBe(false)
+
+  await ui.press({ key: 'all' })
+  const whole = texts(await ui.drawn())
+  // The whole objective, every list item, every line of the check output.
+  expect(whole.some(row => row.includes('THE-END'))).toBe(true)
+  // (An item's long last word wraps to rows of its own, so its first row is the label.)
+  for (let i = 0; i < 12; i++) {
+    expect(whole.includes(`- done item ${i}`)).toBe(true)
+    expect(whole.includes(`- next item ${i}`)).toBe(true)
+  }
+  expect(whole.includes('FAIL check line 0')).toBe(true)
+  expect(whole.some(row => row.endsWith('…'))).toBe(false)
+  // Taller than the room, so the pane scrolls; still no row wider than the pane.
+  expect(whole.length > bodyRows).toBe(true)
+  expect(whole.filter(row => row.length > bodyColumns)).toEqual([])
+  expect(await ui.find({ key: 'all' })).toBeUndefined()
+
+  await ui.press({ key: 'fit' })
+  const back = texts(await ui.drawn())
+  expect(back.length + 1 <= bodyRows).toBe(true)
+  expect(await ui.find({ key: 'all' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('a pane with room for everything cuts nothing and offers no Show all', async ($, on) => {
+  const w = world(on)
+  await armed($, w)
+  w.files.set(`${DIR}/GOAL.md`, '# Goal\n\n## Objective\nMake the suite green, all of it, in every package of the repository.\n')
+  w.files.set(`${DIR}/PROGRESS.md`, '# Progress\n\n## Done\n- read the failing test\n\n## Next\n- fix the parser\n')
+  await turnEnds($)
+  await w.clock.settle()
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: 'Make the suite green, all of it, in every' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'package of the repository.' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /…$/ })).toBeUndefined()
+  expect(await ui.find({ key: 'all' })).toBeUndefined()
+  await ui.unmount()
 })

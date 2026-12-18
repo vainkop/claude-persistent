@@ -77,7 +77,7 @@ const GOAL = [
 ].join('\n')
 
 test('version: as the manifest has it, and an owner number above any skill version', () => {
-  expect(VERSION).toBe('1.0.0')
+  expect(VERSION).toBe('1.0.1')
   expect(OWNER_VERSION).toBe(1_000_000)
 })
 
@@ -634,15 +634,41 @@ test('fit: wraps to the width and keeps a number of rows', () => {
   expect(fit('', 10, 3)).toEqual([])
 })
 
-test('shares: the growing parts of the pane never take more rows than are free', () => {
-  for (let free = 0; free <= 60; free++) {
-    const got = shares(free)
+test('shares: the parts never take more rows than are free, nor more than they need', () => {
+  const need = { goal: 12, out: 9, next: 10, done: 20 }
+  for (let free = 0; free <= 70; free++) {
+    const got = shares(free, need)
     const rows = got.goal + got.out + (got.next > 0 ? got.next + 2 : 0) + (got.done > 0 ? got.done + 2 : 0)
     expect(rows <= free).toBe(true)
+    for (const part of ['goal', 'out', 'next', 'done'] as const) expect(got[part] <= need[part]).toBe(true)
   }
   // A small pane keeps the goal and the check, and drops the lists.
-  expect(shares(6)).toEqual({ goal: 3, out: 3, next: 0, done: 0 })
-  // A tall one gives every part what it wants.
-  expect(shares(60)).toEqual({ goal: 5, out: 10, next: 6, done: 6 })
-  expect(shares(0)).toEqual({ goal: 0, out: 0, next: 0, done: 0 })
+  expect(shares(6, need)).toEqual({ goal: 3, out: 3, next: 0, done: 0 })
+  // With room for everything, every part is whole.
+  expect(shares(60, need)).toEqual(need)
+  expect(shares(0, need)).toEqual({ goal: 0, out: 0, next: 0, done: 0 })
+  // A short part takes what it needs and no more.
+  expect(shares(30, { goal: 1, out: 2, next: 1, done: 1 })).toEqual({ goal: 1, out: 2, next: 1, done: 1 })
+})
+
+test('section: a heading may carry a note after its name', () => {
+  const text = '## Done\n- a\n\n## Next (20:05Z) — handover: notes.md\n1. b\n2. c\n\n## Next steps\n- no\n\n## Dead ends\n- d\n'
+  expect(section(text, 'Next')).toEqual(['1. b', '2. c'])
+  expect(section(text, 'Done')).toEqual(['- a'])
+  expect(section(text, 'Dead ends')).toEqual(['- d'])
+  expect(section('## Nextish\n- x\n', 'Next')).toEqual([])
+  expect(section('## Non-goals\n- y\n', 'Non')).toEqual([])
+  expect(section('## Next: today\n- z\n', 'Next')).toEqual(['- z'])
+  expect(section('## Non-Goals\n- Kept As Written\n', 'Non-goals')).toEqual(['- Kept As Written'])
+  expect(section('## DONE\n- a\n', 'Done')).toEqual(['- a'])
+  expect(section('## Next - later\n- w\n', 'Next')).toEqual(['- w'])
+})
+
+test('shares: an empty list leaves its rows to the other parts', () => {
+  const withNext = shares(20, { goal: 12, out: 9, next: 10, done: 20 })
+  const noNext = shares(20, { goal: 12, out: 9, next: 0, done: 20 })
+  expect(noNext.next).toBe(0)
+  expect(noNext.done > withNext.done).toBe(true)
+  expect(noNext.goal > withNext.goal).toBe(true)
+  expect(shares(20, { goal: 5, out: 10, next: 0, done: 0 })).toEqual({ goal: 5, out: 10, next: 0, done: 0 })
 })

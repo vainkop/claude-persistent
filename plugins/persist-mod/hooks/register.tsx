@@ -89,6 +89,9 @@ let note = ''
 // True once the line of a run that ended has been cleared by the next turn,
 // so it is not put back after every later turn.
 let endSeen = false
+// The pane fits its room by default and cuts what does not fit. True after the
+// person pressed "Show all": everything is drawn whole and the pane scrolls.
+let showAll = false
 // The closing messages shown as rows in the transcript, by row id.
 const rows = new Map<string, string>()
 let rowCount = 0
@@ -228,8 +231,8 @@ async function refresh($: Engine): Promise<void> {
       dir: place.dir,
       state,
       objective: objective === '' || objective.startsWith('<') ? (state?.objective ?? '') : objective,
-      next: section(progress, 'Next').slice(0, 5),
-      done: section(progress, 'Done').slice(-5),
+      next: section(progress, 'Next').slice(0, 30),
+      done: section(progress, 'Done').slice(-40),
       blocked: state !== null && (await $.fs.exists(`${place.dir}/BLOCKED.md`).catch(() => false)),
       now,
       note,
@@ -558,6 +561,18 @@ async function turnFailed($: Engine, reason: 'error' | 'refusal'): Promise<strin
       true,
     )
   }
+  // A usage limit that is used up (the five-hour or the weekly window) is not
+  // an error to retry against: wait until the window resets, then go on.
+  const reset = await limitReset($, now)
+  if (reset !== null) {
+    const at = new Date(reset.at * 1000).toISOString().slice(11, 16) + 'Z'
+    const next: State = { ...s, last_event: `usage limit reached (${reset.kind}), waiting until ${at}` }
+    await saveState($, place.dir, next)
+    await logEvent($, place.dir, 'limit-wait', next, [])
+    note = `usage limit (${reset.kind}), back at ${at}`
+    armWake($, reset.at + 60, now)
+    return null
+  }
   const errors = s.errors + 1
   const delay = RETRY_AFTER[errors - 1]
   if (delay === undefined) {
@@ -580,6 +595,25 @@ async function turnFailed($: Engine, reason: 'error' | 'refusal'): Promise<strin
   note = `API error, retry in ${Math.round(delay / 60)}m`
   armWake($, now + delay, now)
   return null
+}
+
+// When the usage windows that are used up reset, as epoch seconds: the latest
+// of them, since every one has to reset before a request goes through. Null
+// when none is used up, or when the session cannot say.
+async function limitReset($: Engine, now: number): Promise<{ kind: string; at: number } | null> {
+  try {
+    const usage = await $.session.usage()
+    let latest: { kind: string; at: number } | null = null
+    for (const window of usage.rateLimits ?? []) {
+      if (window.percentUsed < 100 || window.resetsAt === undefined) continue
+      const at = Math.floor(Date.parse(window.resetsAt) / 1000)
+      if (!Number.isFinite(at) || at <= now) continue
+      if (latest === null || at > latest.at) latest = { kind: window.kind, at }
+    }
+    return latest
+  } catch {
+    return null
+  }
 }
 
 // The check tool, the check command and the pane's button: run the check the way
@@ -877,6 +911,7 @@ export const register: Register = on => {
       turnRunning = false
       endSeen = false
       rows.clear()
+      showAll = false
       $.ui.status(undefined)
       $.ui.invalidate('ui.render')
     }
@@ -999,7 +1034,8 @@ export const register: Register = on => {
   // The pane. Everything is sized to the room the pane has: text is wrapped to
   // its width, each part gets a share of its rows, and what matters most comes
   // first, so nothing runs off the right edge and the buttons are never pushed
-  // out of sight.
+  // out of sight. What does not fit ends in an ellipsis, and "Show all" draws
+  // it whole: the pane then scrolls with the arrow and page keys.
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text, Button } = $.ui.resolve(e)
     if (view === null) await refresh($)
@@ -1045,8 +1081,21 @@ export const register: Register = on => {
           ? `check: exit ${s.last_check_rc}, ${fmtLeft(Math.max(0, v.now - s.last_check_at))} ago`
           : `check: exit ${s.last_check_rc}`
 
-    // A list of items in a share of the rows: each item wrapped to two rows at
-    // most, the list cut where its share ends. `fromEnd` keeps the last items.
+    const restRows = resting ? fit(`resting on: ${s.rest_on.join(', ')}`, cols, 2) : []
+    const noteRows = v.note !== '' ? fit(v.note, cols, 2) : []
+    const objective = v.objective || '(objective not written yet)'
+    const out = s.last_check_out.split('\n').filter(line => line.trim() !== '')
+
+    // Every part whole, wrapped to the pane's width: what "Show all" draws,
+    // and the measure of what the fitted view leaves out.
+    const whole = {
+      goal: fit(objective, cols, 400),
+      out: out.flatMap(line => fit(line, cols, 20)),
+      next: v.next.flatMap(line => fit(line, cols, 20)),
+      done: v.done.flatMap(line => fit(line, cols, 20)),
+    }
+    // The fitted view: a list item takes two rows at most, and each part gets a
+    // share of the rows the pane has. `fromEnd` keeps the last items.
     const listed = (items: string[], share: number, fromEnd = false): string[] => {
       const groups: string[][] = []
       let used = 0
@@ -1058,16 +1107,28 @@ export const register: Register = on => {
       }
       return (fromEnd ? groups.reverse() : groups).flat()
     }
-    const restRows = resting ? fit(`resting on: ${s.rest_on.join(', ')}`, cols, 2) : []
-    const noteRows = v.note !== '' ? fit(v.note, cols, 2) : []
+    const rowsCapped = (items: string[]): number => items.reduce((n, item) => n + fit(item, cols, 2).length, 0)
     // Rows that are always there: headline, limits, buttons, a blank, the Goal
     // title, a blank, the check title, a blank, the last event and the folder.
-    const share = shares(room - 10 - restRows.length - noteRows.length)
-    const goalRows = fit(v.objective || '(objective not written yet)', cols, share.goal)
-    const out = s.last_check_out.split('\n').filter(line => line.trim() !== '')
-    const outRows = listed(out, share.out, true)
-    const nextRows = listed(v.next, share.next)
-    const doneRows = listed(v.done, share.done, true)
+    const share = shares(room - 10 - restRows.length - noteRows.length, {
+      goal: whole.goal.length,
+      out: rowsCapped(out),
+      next: rowsCapped(v.next),
+      done: rowsCapped(v.done),
+    })
+    const fitted = {
+      goal: fit(objective, cols, share.goal),
+      out: listed(out, share.out, true),
+      next: listed(v.next, share.next),
+      done: listed(v.done, share.done, true),
+    }
+    const isCut = (['goal', 'out', 'next', 'done'] as const).some(part => fitted[part].length < whole[part].length)
+    const shown = showAll ? whole : fitted
+    const goalRows = shown.goal
+    const outRows = shown.out
+    const nextRows = shown.next
+    const doneRows = shown.done
+    const short = cols < 40
     const consent = (label: string) => `Pressed ${label} in the persist pane`
 
     return (
@@ -1087,7 +1148,7 @@ export const register: Register = on => {
         <Box flexDirection="row" columnGap={2}>
           <Button
             key="check"
-            label="Run check"
+            label={short ? 'Check' : 'Run check'}
             onPress={async () => {
               await checkNow($)
             }}
@@ -1117,6 +1178,27 @@ export const register: Register = on => {
               }}
             />
           ) : null}
+          {showAll ? (
+            <Button
+              key="fit"
+              label="Fit (a)"
+              hotkey="a"
+              onPress={() => {
+                showAll = false
+                $.ui.invalidate('ui.render')
+              }}
+            />
+          ) : isCut ? (
+            <Button
+              key="all"
+              label={short ? 'All (a)' : 'Show all (a)'}
+              hotkey="a"
+              onPress={() => {
+                showAll = true
+                $.ui.invalidate('ui.render')
+              }}
+            />
+          ) : null}
         </Box>
         <Text> </Text>
         <Text bold>Goal</Text>
@@ -1141,12 +1223,20 @@ export const register: Register = on => {
           <Text dimColor>{row}</Text>
         ))}
         <Text> </Text>
-        <Text dimColor wrap="truncate-end">
-          {s.last_event}
-        </Text>
-        <Text dimColor wrap="truncate-start">
-          {v.dir}
-        </Text>
+        {showAll ? (
+          fit(s.last_event, cols, 6).map(row => <Text dimColor>{row}</Text>)
+        ) : (
+          <Text dimColor wrap="truncate-end">
+            {s.last_event}
+          </Text>
+        )}
+        {showAll ? (
+          fit(v.dir, cols, 6).map(row => <Text dimColor>{row}</Text>)
+        ) : (
+          <Text dimColor wrap="truncate-start">
+            {v.dir}
+          </Text>
+        )}
       </Box>
     )
   })

@@ -112,7 +112,7 @@ A command decides when the goal is met, because agents misjudge their own progre
 
 The hook reads the limits back in its own message. "Keep going" pressure raised rule violations from 32.2% to 43.6% across 12 models, and rules stated in the conversation were broken far less often than rules left in a document ([Unfinished-Bench](https://arxiv.org/html/2611.17460v1)). The skill also tells Claude that the goal never outranks its limits.
 
-The full goal comes back only on the first, review, changed-goal and check-in turns. A reminder on every turn turns into noise, and agents start looping on it ([arXiv 2603.05344](https://arxiv.org/html/2603.05344v2)).
+The full goal comes back only on the first, review, changed-goal and check-in turns. A reminder on every turn becomes noise that the model learns to ignore ([arXiv 2603.05344](https://arxiv.org/html/2603.05344v2)).
 
 A run with no progress is paused. Runaway token spend is a common complaint about agent loops, and a review of the practitioner literature found no systematic evidence for the benefits people claim ([arXiv 2608.21884](https://arxiv.org/abs/2608.21884)).
 

@@ -2,7 +2,7 @@
 // plain functions. register.tsx does the reading, writing and drawing.
 
 // Keep in step with "version" in .claude-plugin/plugin.json (a test checks it).
-export const VERSION = '1.0.0'
+export const VERSION = '1.0.1'
 
 // Who drives a goal. The persist skill (the sibling plugin with a shell Stop
 // hook) writes its own version here as a number, 10000 for 1.0.0, and stands
@@ -245,27 +245,29 @@ export function fit(text: string, cols: number, maxRows: number): string[] {
 }
 
 // How the pane's free rows are shared between its parts that can grow: the
-// goal, the check output, and the Next and Done lists. Each number is rows of
-// content; a list that gets any also costs two more for its blank line and
-// title. Small panes drop Done first, then Next.
+// goal, the check output, and the Next and Done lists. `need` is the rows each
+// part takes when shown whole, and no part gets more than that, so a pane with
+// room cuts nothing. Each number is rows of content; a list that gets any also
+// costs two more, for its blank line and its title. A small pane drops Done
+// first, then Next.
 export type Shares = { goal: number; out: number; next: number; done: number }
-export function shares(free: number): Shares {
+export function shares(free: number, need: Shares): Shares {
   const got: Shares = { goal: 0, out: 0, next: 0, done: 0 }
-  const want: Shares = { goal: 5, out: 10, next: 6, done: 6 }
   let left = Math.max(0, Math.floor(free))
-  const give = (key: keyof Shares, rows: number, cost = rows): void => {
-    if (left < cost) return
-    got[key] += rows
-    left -= cost
+  const give = (key: keyof Shares, rows: number, extra = 0): void => {
+    const n = Math.min(rows, need[key])
+    if (n <= 0 || left < n + extra) return
+    got[key] += n
+    left -= n + extra
   }
   give('goal', 2)
   give('out', 2)
-  give('next', 1, 3)
-  give('done', 1, 3)
+  give('next', 1, 2)
+  give('done', 1, 2)
   for (let grown = true; grown && left > 0; ) {
     grown = false
-    for (const key of ['out', 'next', 'goal', 'done'] as const) {
-      if (left > 0 && got[key] > 0 && got[key] < want[key]) {
+    for (const key of ['goal', 'out', 'next', 'done'] as const) {
+      if (left > 0 && got[key] > 0 && got[key] < need[key]) {
         got[key] += 1
         left -= 1
         grown = true
@@ -292,8 +294,14 @@ export function fmtTokens(n: number): string {
 export function section(text: string, heading: string): string[] {
   const out: string[] = []
   let on = false
+  const head = ('## ' + heading).toLowerCase()
   for (const line of text.split('\n')) {
-    if (line.trim() === '## ' + heading) {
+    // "## Non-Goals" is the same heading as "## Non-goals".
+    const t = line.trim().toLowerCase()
+    // The heading itself, or the heading with a note after it, as in
+    // "## Next (20:05Z)" or "## Next: today". "## Next steps" and
+    // "## Non-goals" are other headings.
+    if (t === head || (t.startsWith(head) && /^(:|\s+[^\sA-Za-z0-9])/.test(t.slice(head.length)))) {
       on = true
       continue
     }
