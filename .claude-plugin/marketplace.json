@@ -10,6 +10,12 @@
       "source": "./plugins/persist",
       "description": "Keep a session working toward a goal until a check script passes, a deadline hits or a turn limit is reached",
       "category": "productivity"
+    },
+    {
+      "name": "persist-mod",
+      "source": "./plugins/persist-mod",
+      "description": "The same goal keeper as a mod: a /persist command that answers at once, a status line and a pane",
+      "category": "productivity"
     }
   ]
 }

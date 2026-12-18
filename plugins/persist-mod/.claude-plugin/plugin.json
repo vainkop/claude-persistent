@@ -1,0 +1,16 @@
+{
+  "name": "persist-mod",
+  "version": "1.0.0",
+  "description": "Keep a Claude Code session working toward a goal until a check script passes, a deadline hits or a limit is reached. A mod: /persist command, status line and pane. The goal lives in files you can edit mid-run.",
+  "author": {
+    "name": "vainkop"
+  },
+  "repository": "https://github.com/vainkop/claude-persistent",
+  "license": "MIT",
+  "keywords": [
+    "goal",
+    "persistent",
+    "long-running",
+    "mod"
+  ]
+}

@@ -1,0 +1,648 @@
+// Tests of the pure logic in hooks/core.ts: no session, no engine calls.
+import { expect, test } from 'claude-code/testing'
+
+import {
+  COMMANDS,
+  OWNER_VERSION,
+  VERSION,
+  brief,
+  briefing,
+  closing,
+  cmd,
+  decide,
+  extendState,
+  extractLimits,
+  fit,
+  fmtLeft,
+  fmtTokens,
+  hash,
+  help,
+  isTemplateCheck,
+  newState,
+  normalize,
+  nudge,
+  parseArgs,
+  parseCount,
+  parseSpan,
+  resumePrompt,
+  section,
+  setCommand,
+  setupPrompt,
+  shares,
+  statusLine,
+  statusText,
+  templates,
+  trackCheck,
+} from '../hooks/core'
+import type { Facts, State } from '../hooks/core'
+
+const NOW = 1_800_000_000
+const DIR = '/proj/.persist/abc'
+
+const fresh = (over: Partial<State> = {}): State => ({
+  ...newState(NOW, { forSecs: 3600, maxTurns: 10 }, 'make it green'),
+  ...over,
+})
+
+const facts = (over: Partial<Facts> = {}): Facts => ({
+  now: NOW + 60,
+  blocked: false,
+  rc: 1,
+  out: 'FAIL: 2 tests',
+  timedOut: false,
+  checkIsReal: true,
+  checkChanged: false,
+  goalSha: 'g1',
+  progressSha: 'p1',
+  tree: 't1',
+  working: [],
+  ...over,
+})
+
+const GOAL = [
+  '# Goal',
+  '',
+  '## Objective',
+  'Make the suite green.',
+  '',
+  '## Acceptance',
+  'npm test exits 0',
+  '',
+  '## Non-goals',
+  'No refactor of the parser.',
+  '',
+  '## Constraints',
+  'Do not touch prod config.',
+  '',
+].join('\n')
+
+test('version: as the manifest has it, and an owner number above any skill version', () => {
+  expect(VERSION).toBe('1.0.0')
+  expect(OWNER_VERSION).toBe(1_000_000)
+})
+
+test('the command is /do, and every message follows the name it was given', () => {
+  expect(COMMANDS).toEqual(['do', 'persist-mod'])
+  expect(cmd()).toBe('/do')
+  expect(help()).toContain('/do <objective> [for 6h]')
+  expect(help()).toContain('/do off')
+  expect(statusLine(fresh({ status: 'deadline' }), NOW)).toBe('stopped: deadline reached · /do extend')
+  expect(parseArgs('for 6h', false)).toEqual({
+    mode: 'error',
+    text: 'give an objective, for example: /do make the test suite pass for 6h',
+  })
+
+  setCommand('persist-mod')
+  try {
+    expect(cmd()).toBe('/persist-mod')
+    expect(help()).toContain('/persist-mod <objective> [for 6h]')
+    expect(help().includes('/do')).toBe(false)
+    expect(statusLine(fresh({ status: 'stalled' }), NOW)).toBe('stalled: no progress · /persist-mod extend')
+    expect(closing('deadline', fresh(), { now: NOW, dir: DIR, goal: '', progress: '', rc: 1 })).toContain(
+      'To go on: /persist-mod extend',
+    )
+    expect(setupPrompt('x', DIR, fresh()).context).toStartWith('The user started a persist goal with /persist-mod.')
+  } finally {
+    setCommand('do')
+  }
+})
+
+test('parseSpan: minutes, hours, days; junk is null', () => {
+  expect(parseSpan('90m')).toBe(5400)
+  expect(parseSpan('6h')).toBe(21600)
+  expect(parseSpan('2d')).toBe(172800)
+  expect(parseSpan('0h')).toBeNull()
+  expect(parseSpan('6')).toBeNull()
+  expect(parseSpan('h')).toBeNull()
+  expect(parseSpan('6w')).toBeNull()
+})
+
+test('parseCount: plain, k and m; junk and zero are null', () => {
+  expect(parseCount('500')).toBe(500)
+  expect(parseCount('2k')).toBe(2000)
+  expect(parseCount('1.5m')).toBe(1_500_000)
+  expect(parseCount('2M')).toBe(2_000_000)
+  expect(parseCount('0')).toBeNull()
+  expect(parseCount('abc')).toBeNull()
+})
+
+test('extractLimits: trailing clauses come off the objective', () => {
+  const got = extractLimits('fix the flaky tests for 6h max 100 turns')
+  expect(got.rest).toBe('fix the flaky tests')
+  expect(got.limits).toEqual({ forSecs: 21600, maxTurns: 100 })
+})
+
+test('extractLimits: a token budget, commas and "and"', () => {
+  const got = extractLimits('ship the report, for 2d, max 50 turns and max 2m tokens.')
+  expect(got.rest).toBe('ship the report')
+  expect(got.limits).toEqual({ forSecs: 172800, maxTurns: 50, maxTokens: 2_000_000 })
+})
+
+test('extractLimits: a leading "for 48h:" comes off too', () => {
+  const got = extractLimits('for 48h: finish the task from my first message')
+  expect(got.rest).toBe('finish the task from my first message')
+  expect(got.limits).toEqual({ forSecs: 172800 })
+})
+
+test('extractLimits: limit words inside the objective stay', () => {
+  const got = extractLimits('write a plan for 2d rendering and max 3 turns of review in the doc')
+  expect(got.rest).toBe('write a plan for 2d rendering and max 3 turns of review in the doc')
+  expect(got.limits).toEqual({})
+})
+
+test('parseArgs: empty shows the status and the pane', () => {
+  expect(parseArgs('', false)).toEqual({ mode: 'status', pane: true })
+  expect(parseArgs('   ', true)).toEqual({ mode: 'status', pane: true })
+})
+
+test('parseArgs: one-word commands', () => {
+  expect(parseArgs('status', true).mode).toBe('status')
+  expect(parseArgs('pane', true).mode).toBe('pane')
+  expect(parseArgs('check', true).mode).toBe('check')
+  expect(parseArgs('help', false).mode).toBe('help')
+  for (const word of ['off', 'stop', 'cancel', 'clear', 'OFF']) {
+    expect(parseArgs(word, true).mode).toBe('off')
+  }
+})
+
+test('parseArgs: an objective that starts with a command word is still an objective', () => {
+  const got = parseArgs('check the logs and fix the crash for 2h', false)
+  expect(got).toEqual({
+    mode: 'new',
+    objective: 'check the logs and fix the crash',
+    limits: { forSecs: 7200 },
+  })
+  expect(parseArgs('stop the memory leak in worker.ts', true).mode).toBe('new')
+  expect(parseArgs('extend the API with pagination', true).mode).toBe('new')
+})
+
+test('parseArgs: extend takes limits only', () => {
+  expect(parseArgs('extend', true)).toEqual({ mode: 'extend', limits: {} })
+  expect(parseArgs('extend for 8h max 500 turns', true)).toEqual({
+    mode: 'extend',
+    limits: { forSecs: 28800, maxTurns: 500 },
+  })
+})
+
+test('parseArgs: continue carries a message when a goal exists', () => {
+  expect(parseArgs('continue', true)).toEqual({ mode: 'continue', message: '' })
+  expect(parseArgs('continue use the staging DB', true)).toEqual({
+    mode: 'continue',
+    message: 'use the staging DB',
+  })
+  expect(parseArgs('resume', true).mode).toBe('continue')
+  // With no goal, the same words are an objective.
+  expect(parseArgs('continue the migration to v2', false).mode).toBe('new')
+  expect(parseArgs('continue', false).mode).toBe('continue')
+})
+
+test('parseArgs: limits with no objective is an error', () => {
+  const got = parseArgs('for 6h', false)
+  expect(got.mode).toBe('error')
+})
+
+test('fmtLeft and fmtTokens', () => {
+  expect(fmtLeft(3 * 3600 + 5 * 60)).toBe('3h 05m')
+  expect(fmtLeft(-10)).toBe('0h 00m')
+  expect(fmtTokens(950)).toBe('950')
+  expect(fmtTokens(1500)).toBe('1.5k')
+  expect(fmtTokens(340_000)).toBe('340k')
+  expect(fmtTokens(1_250_000)).toBe('1.3M')
+})
+
+test('section: the non-blank lines under one heading', () => {
+  expect(section(GOAL, 'Objective')).toEqual(['Make the suite green.'])
+  expect(section(GOAL, 'Constraints')).toEqual(['Do not touch prod config.'])
+  expect(section(GOAL, 'Missing')).toEqual([])
+})
+
+test('hash: stable, 16 hex characters, different for different text', () => {
+  expect(hash('a')).toBe(hash('a'))
+  expect(hash('a')).toMatch(/^[0-9a-f]{16}$/)
+  expect(hash('a') === hash('b')).toBe(false)
+})
+
+test('templates: the check template fails and is recognised', () => {
+  expect(isTemplateCheck(templates.check)).toBe(true)
+  expect(isTemplateCheck('#!/bin/bash\nnpm test\n')).toBe(false)
+  for (const heading of ['Objective', 'Acceptance', 'Non-goals', 'Constraints']) {
+    expect(templates.goal).toContain('## ' + heading)
+  }
+  for (const heading of ['Done', 'Next', 'Assumptions', 'Dead ends', 'Goal changes']) {
+    expect(templates.progress).toContain('## ' + heading)
+  }
+})
+
+test('newState: defaults are 24h, 1000 turns, no token limit', () => {
+  const s = newState(NOW, {}, 'x')
+  expect(s.status).toBe('active')
+  expect(s.deadline).toBe(NOW + 86400)
+  expect(s.max_turns).toBe(1000)
+  expect(s.max_tokens).toBe(0)
+  expect(s.owner_version).toBe(OWNER_VERSION)
+  expect(s.rest_max).toBe(1800)
+  expect(s.stall_warn).toBe(5)
+  expect(s.stall_stop).toBe(15)
+})
+
+test('normalize: a state file the persist skill wrote gets defaults for what it lacks', () => {
+  const s = normalize({ status: 'active', deadline: NOW + 10, turns: 3, max_turns: 200, owner_version: 10000 })
+  expect(s).toBeDefined()
+  expect(s?.turns).toBe(3)
+  expect(s?.max_turns).toBe(200)
+  expect(s?.max_tokens).toBe(0)
+  expect(s?.tokens).toBe(0)
+  expect(s?.review_every).toBe(5)
+  expect(s?.owner_version).toBe(10000)
+  expect(normalize('nope')).toBeNull()
+  expect(normalize({ turns: 1 })).toBeNull()
+})
+
+test('trackCheck: the template is not armed', () => {
+  const got = trackCheck(fresh(), templates.check)
+  expect(got.arm).toBe(false)
+  expect(got.changed).toBe(false)
+  expect(got.state.check_sha0).toBe('')
+})
+
+test('trackCheck: the first real check is armed, a later edit is counted', () => {
+  const first = trackCheck(fresh(), 'npm test')
+  expect(first.arm).toBe(true)
+  expect(first.changed).toBe(false)
+  expect(first.state.check_sha0).toBe(hash('npm test'))
+
+  const same = trackCheck(first.state, 'npm test')
+  expect(same.arm).toBe(false)
+  expect(same.changed).toBe(false)
+  expect(same.state.check_edits).toBe(0)
+
+  const edited = trackCheck(same.state, 'true')
+  expect(edited.changed).toBe(true)
+  expect(edited.state.check_edits).toBe(1)
+  expect(edited.state.check_sha0).toBe(hash('npm test'))
+})
+
+test('decide: BLOCKED.md pauses before anything else, goal stays active', () => {
+  const d = decide(fresh(), facts({ blocked: true, rc: 0 }))
+  expect(d.kind).toBe('paused')
+  expect(d.state.status).toBe('active')
+  expect(d.state.turns).toBe(0)
+})
+
+test('decide: a passing check is met, even past the deadline', () => {
+  const d = decide(fresh(), facts({ rc: 0, now: NOW + 99999 }))
+  expect(d.kind).toBe('met')
+  expect(d.state.status).toBe('met')
+  expect(d.state.last_check_rc).toBe(0)
+})
+
+test('decide: a failing real check is remembered as seen failing', () => {
+  expect(decide(fresh(), facts()).state.fail_seen).toBe(true)
+  expect(decide(fresh(), facts({ checkIsReal: false })).state.fail_seen).toBe(false)
+})
+
+test('decide: deadline, then turn limit, then token limit', () => {
+  expect(decide(fresh(), facts({ now: NOW + 3600 })).kind).toBe('deadline')
+  expect(decide(fresh(), facts({ now: NOW + 3600 })).state.status).toBe('deadline')
+  expect(decide(fresh({ turns: 10 }), facts()).kind).toBe('max_turns')
+  expect(decide(fresh({ max_tokens: 1000, tokens: 1000 }), facts()).kind).toBe('max_tokens')
+  expect(decide(fresh({ max_tokens: 0, tokens: 5_000_000 }), facts()).kind).toBe('continue')
+})
+
+test('decide: not met sends Claude back and counts the turn', () => {
+  const d = decide(fresh(), facts())
+  expect(d.kind).toBe('continue')
+  expect(d.state.turns).toBe(1)
+  expect(d.first).toBe(true)
+  expect(d.review).toBe(false)
+  expect(d.state.goal_sha).toBe('g1')
+  expect(d.state.status).toBe('active')
+})
+
+test('decide: every review_every-th turn is a review turn', () => {
+  const d = decide(fresh({ turns: 4, goal_sha: 'g1' }), facts())
+  expect(d.state.turns).toBe(5)
+  expect(d.review).toBe(true)
+  expect(d.first).toBe(false)
+})
+
+test('decide: an edited GOAL.md is noticed', () => {
+  expect(decide(fresh({ goal_sha: 'old' }), facts()).goalChanged).toBe(true)
+  expect(decide(fresh({ goal_sha: 'g1' }), facts()).goalChanged).toBe(false)
+})
+
+test('decide: a working background agent means rest, with a wake-up time', () => {
+  const d = decide(fresh(), facts({ working: ['Explore:running'] }))
+  expect(d.kind).toBe('rest')
+  expect(d.state.turns).toBe(0)
+  expect(d.state.rest_since).toBe(NOW + 60)
+  expect(d.state.rest_on).toEqual(['Explore:running'])
+  expect(d.wakeAt).toBe(NOW + 60 + 1800)
+})
+
+test('decide: after rest_max of rest, one check-in turn and a new rest window', () => {
+  const s = fresh({ rest_since: NOW })
+  const d = decide(s, facts({ now: NOW + 1800, working: ['Explore:running'] }))
+  expect(d.kind).toBe('continue')
+  expect(d.checkin).toBe(true)
+  expect(d.rested).toBe(1800)
+  expect(d.state.rest_since).toBe(NOW + 1800)
+  expect(d.state.turns).toBe(1)
+})
+
+test('decide: a rest Claude asked for holds until its time, then says so', () => {
+  const s = fresh({ rest_until: NOW + 600, rest_reason: 'CI run 123' })
+  const resting = decide(s, facts({ now: NOW + 60 }))
+  expect(resting.kind).toBe('rest')
+  expect(resting.wakeAt).toBe(NOW + 600)
+  expect(resting.state.rest_on).toEqual(['CI run 123'])
+
+  const over = decide(resting.state, facts({ now: NOW + 600 }))
+  expect(over.kind).toBe('continue')
+  expect(over.restOver).toBe('CI run 123')
+  expect(over.state.rest_until).toBe(0)
+  expect(over.state.rest_since).toBe(0)
+})
+
+test('decide: nothing resting clears the rest fields', () => {
+  const d = decide(fresh({ rest_since: NOW, rest_on: ['x'] }), facts())
+  expect(d.state.rest_since).toBe(0)
+  expect(d.state.rest_on).toEqual([])
+})
+
+test('decide: the same picture turn after turn counts as a stall', () => {
+  let s = fresh()
+  for (let i = 1; i <= 4; i++) {
+    const d = decide(s, facts())
+    expect(d.state.stall_count).toBe(i)
+    expect(d.stallWarn).toBe(false)
+    s = d.state
+  }
+  const fifth = decide(s, facts())
+  expect(fifth.state.stall_count).toBe(5)
+  expect(fifth.stallWarn).toBe(true)
+})
+
+test('decide: any change resets the stall count', () => {
+  const one = decide(fresh(), facts())
+  const two = decide(one.state, facts())
+  expect(two.state.stall_count).toBe(2)
+  expect(decide(two.state, facts({ progressSha: 'p2' })).state.stall_count).toBe(1)
+  expect(decide(two.state, facts({ out: 'FAIL: 1 test' })).state.stall_count).toBe(1)
+  expect(decide(two.state, facts({ tree: 't2' })).state.stall_count).toBe(1)
+})
+
+test('decide: stall_stop identical turns pause the run', () => {
+  const one = decide(fresh({ max_turns: 100 }), facts())
+  const s = { ...one.state, stall_count: 14 }
+  const d = decide(s, facts())
+  expect(d.kind).toBe('stalled')
+  expect(d.state.status).toBe('stalled')
+  expect(d.state.turns).toBe(1)
+})
+
+test('decide: check-in turns do not count toward a stall', () => {
+  const s = fresh({ rest_since: NOW, stall_count: 3, stall_hash: 'x' })
+  const d = decide(s, facts({ now: NOW + 1800, working: ['a:running'] }))
+  expect(d.checkin).toBe(true)
+  expect(d.state.stall_count).toBe(3)
+})
+
+const said = (over: Partial<Parameters<typeof nudge>[1]> = {}) => ({
+  now: NOW + 60,
+  dir: DIR,
+  goal: GOAL,
+  out: 'FAIL: 2 tests',
+  rc: 1,
+  timedOut: false,
+  checkChanged: false,
+  ...over,
+})
+
+test('nudge: the user sees the verdict, Claude also gets the goal and the limits rule', () => {
+  const d = decide(fresh(), facts())
+  const { text, context } = nudge(d, said())
+  expect(text).toBe('persist: goal not met. Turn 1 of 10, 0h 59m left. check.sh exit 1:\nFAIL: 2 tests')
+  expect(context).toContain('Objective: Make the suite green.')
+  expect(context).toContain('Do not touch prod config.')
+  expect(context).toContain('No refactor of the parser.')
+  expect(context).toContain('outrank the goal')
+  expect(context).toContain(DIR + '/BLOCKED.md')
+  expect(context).toContain('Log what you tried in PROGRESS.md')
+})
+
+test('nudge: an ordinary turn does not recite the goal again', () => {
+  const d = decide(fresh({ turns: 1, goal_sha: 'g1' }), facts())
+  const { text, context } = nudge(d, said({ out: 'x' }))
+  expect(context.includes('Objective:')).toBe(false)
+  expect(context.includes('Review turn')).toBe(false)
+  expect(text.includes('Review turn')).toBe(false)
+  // The limits rule is on every turn.
+  expect(context).toContain('outrank the goal')
+})
+
+test('nudge: review turn, goal change, check edit, stall warning, timeout', () => {
+  const review = decide(fresh({ turns: 4, goal_sha: 'old' }), facts())
+  const { text, context } = nudge(review, said({ out: '', rc: 142, timedOut: true, checkChanged: true }))
+  expect(text).toContain('check.sh timed out after 600s')
+  expect(text).toContain('(no output)')
+  expect(text).toContain('Review turn.')
+  expect(text).toContain('GOAL.md changed since your last stop')
+  expect(text).toContain('check.sh changed since your last stop')
+  expect(text).toContain(DIR + '/check.armed.sh')
+  expect(context).toContain('list each assumption')
+  expect(context).toContain('mcp__persist-mod__rest')
+  expect(context).toContain('Objective: Make the suite green.')
+
+  const before = decide(fresh(), facts()).state.stall_hash
+  const stalled = decide(fresh({ stall_count: 4, stall_hash: before, goal_sha: 'g1' }), facts())
+  const warn = nudge(stalled, said())
+  expect(warn.text).toContain('No progress: 5 turns')
+  expect(warn.text).toContain('pauses the run at 15')
+})
+
+test('nudge: a check-in names what the session rested on', () => {
+  const d = decide(fresh({ rest_since: NOW }), facts({ now: NOW + 1800, working: ['Explore:running'] }))
+  const { text, context } = nudge(d, said({ now: NOW + 1800, out: 'x' }))
+  expect(text).toStartWith('persist: check-in. This session has rested 30 min on: Explore:running. Goal not met.')
+  expect(context).toContain('still doing work that moves the goal')
+  expect(context).toContain('Objective: Make the suite green.')
+})
+
+test('nudge: a rest that ran out says what it was for', () => {
+  const s = fresh({ rest_until: NOW + 30, rest_reason: 'CI run 123', goal_sha: 'g1' })
+  const d = decide(s, facts({ now: NOW + 60 }))
+  const { text } = nudge(d, said({ out: 'x' }))
+  expect(text).toStartWith('persist: the rest you asked for is over (CI run 123). Goal not met.')
+})
+
+test('closing: goal met, in capitals, with the summary and the warnings', () => {
+  const s = fresh({ status: 'met', turns: 4, check_edits: 2, fail_seen: false, tokens: 1_250_000 })
+  const text = closing('met', s, {
+    now: NOW + 754,
+    dir: DIR,
+    goal: GOAL,
+    progress: '# Progress\n\n## Done\n- fixed parser\n- added test\n\n## Next\n',
+    rc: 0,
+  })
+  const lines = text.split('\n')
+  expect(lines[0]).toBe('PERSIST: GOAL MET')
+  expect(text).toContain('Objective: Make the suite green.')
+  expect(text).toContain('Result: check.sh passed. 4 forced turn(s), 0h 12m elapsed, 1.3M tokens.')
+  expect(text).toContain('Done:\n- fixed parser\n- added test')
+  expect(text).toContain('WARNING: check.sh never failed during this run')
+  expect(text).toContain('WARNING: check.sh was edited 2 time(s)')
+  expect(text).toContain('State: ' + DIR)
+})
+
+test('closing: a clean run has no warnings', () => {
+  const s = fresh({ status: 'met', fail_seen: true })
+  const text = closing('met', s, { now: NOW + 60, dir: DIR, goal: GOAL, progress: '', rc: 0 })
+  expect(text.includes('WARNING')).toBe(false)
+})
+
+test('closing: the limits, the stall and the pause each have a headline', () => {
+  const ctx = { now: NOW + 60, dir: DIR, goal: GOAL, progress: '', rc: 1 }
+  expect(closing('deadline', fresh({ turns: 3 }), ctx)).toStartWith('PERSIST: GOAL NOT MET - DEADLINE REACHED')
+  expect(closing('max_turns', fresh({ turns: 10 }), ctx)).toStartWith('PERSIST: GOAL NOT MET - TURN LIMIT REACHED')
+  expect(closing('max_tokens', fresh({ tokens: 9 }), ctx)).toStartWith('PERSIST: GOAL NOT MET - TOKEN LIMIT REACHED')
+  expect(closing('stalled', fresh({ stall_count: 15 }), ctx)).toStartWith('PERSIST: GOAL NOT MET - STALLED')
+  expect(closing('deadline', fresh(), ctx)).toContain('/do extend')
+  const paused = closing('paused', fresh(), { ...ctx, question: 'Which DB should I use?' })
+  expect(paused).toStartWith('PERSIST: PAUSED - CLAUDE NEEDS YOU')
+  expect(paused).toContain('Which DB should I use?')
+  expect(paused).toContain(DIR + '/BLOCKED.last.md')
+})
+
+test('brief: a closing message on one line', () => {
+  expect(brief('PERSIST: GOAL MET\nObjective: x\nResult: check.sh passed. 2 forced turn(s).\nState: /d')).toBe(
+    'PERSIST: GOAL MET · check.sh passed. 2 forced turn(s).',
+  )
+  expect(brief('PERSIST: PAUSED - CLAUDE NEEDS YOU\nWhich DB?\nmore')).toBe('PERSIST: PAUSED - CLAUDE NEEDS YOU · Which DB?')
+  expect(brief('ONLY')).toBe('ONLY')
+  expect(brief('A\nB').includes('\n')).toBe(false)
+})
+
+test('extendState: no flags revive only the limits that ran out', () => {
+  const s = fresh({ status: 'deadline', deadline: NOW - 5, turns: 4, stall_count: 9, stall_hash: 'x', rest_since: 5 })
+  const e = extendState(s, {}, NOW)
+  expect(e.status).toBe('active')
+  expect(e.deadline).toBe(NOW + 86400)
+  expect(e.max_turns).toBe(10)
+  expect(e.stall_count).toBe(0)
+  expect(e.stall_hash).toBe('')
+  expect(e.rest_since).toBe(0)
+  expect(e.owner_version).toBe(OWNER_VERSION)
+
+  const turnsOut = extendState(fresh({ status: 'max_turns', turns: 10 }), {}, NOW)
+  expect(turnsOut.max_turns).toBe(1010)
+  expect(turnsOut.deadline).toBe(NOW + 3600)
+
+  const tokensOut = extendState(fresh({ status: 'max_tokens', max_tokens: 100, tokens: 150 }), {}, NOW)
+  expect(tokensOut.max_tokens).toBe(250)
+})
+
+test('extendState: flags count from now and from what is already used', () => {
+  const e = extendState(fresh({ turns: 7, tokens: 500 }), { forSecs: 7200, maxTurns: 20, maxTokens: 1000 }, NOW + 100)
+  expect(e.deadline).toBe(NOW + 100 + 7200)
+  expect(e.max_turns).toBe(27)
+  expect(e.max_tokens).toBe(1500)
+})
+
+test('statusLine: one short line for each state', () => {
+  expect(statusLine(fresh({ turns: 3, last_check_rc: 1 }), NOW + 60)).toBe('active · turn 3/10 · 0h 59m left · check exit 1')
+  expect(statusLine(fresh({ rest_since: NOW, rest_on: ['CI run 123'] }), NOW + 600)).toStartWith('resting 10m on CI run 123 · turn 0/10')
+  expect(statusLine(fresh({ status: 'met', turns: 4 }), NOW + 60)).toStartWith('GOAL MET')
+  expect(statusLine(fresh({ status: 'off' }), NOW)).toBe('off')
+  expect(statusLine(fresh({ max_tokens: 2_000_000, tokens: 340_000 }), NOW)).toContain('340k/2.0M tokens')
+})
+
+test('statusText: the lines /do status prints', () => {
+  const text = statusText(fresh({ turns: 2, last_check_rc: 1, check_edits: 1, stall_count: 3 }), NOW + 60, DIR, true)
+  expect(text.split('\n')[0]).toBe('make it green')
+  expect(text).toContain('status:     active')
+  expect(text).toContain('turns:      2 of 10')
+  expect(text).toContain('time left:  0h 59m')
+  expect(statusText(fresh({ status: 'met', last_check_at: NOW + 754 }), NOW + 9999, DIR, false)).toContain('ran for:    0h 12m')
+  expect(text).toContain('last check: exit 1')
+  expect(text).toContain('no progress: 3 forced turns in a row (pause at 15)')
+  expect(text).toContain('check.sh:   edited 1 time(s)')
+  expect(text).toContain('state dir:  ' + DIR)
+  expect(text).toContain('BLOCKED.md is present')
+})
+
+test('setupPrompt: a two-line prompt, and the brief with the objective and the rules', () => {
+  const { text, context } = setupPrompt('make the suite green', DIR, fresh())
+  expect(text.split('\n')).toHaveLength(2)
+  expect(text).toStartWith('persist: goal armed. Limits: 1h 00m, 10 turns. Call the mcp__persist-mod__brief tool now')
+  expect(text).toContain('State folder: ' + DIR)
+  expect(context).toContain('<objective>\nmake the suite green\n</objective>')
+  expect(context).toContain(DIR + '/GOAL.md')
+  expect(context).toContain(DIR + '/check.sh')
+  expect(context).toContain('mcp__persist-mod__check')
+  expect(context).toContain('mcp__persist-mod__rest')
+  expect(context).toContain(DIR + '/BLOCKED.md')
+  expect(context).toContain('GOAL MET')
+  expect(context).toContain('It must fail')
+  expect(context).toContain('1h 00m')
+  expect(context).toContain('10 turns')
+})
+
+test('briefing: a new goal gets the setup steps, a goal that is set up does not', () => {
+  const fresh1 = briefing(fresh(), DIR, templates.goal)
+  expect(fresh1).toContain('<objective>\nmake it green\n</objective>')
+  expect(fresh1).toContain('Do this now:')
+
+  // A goal the persist skill started carries no objective in state.json.
+  const setUp = briefing(fresh({ objective: '', turns: 3 }), DIR, GOAL)
+  expect(setUp).toStartWith('This session has a persist goal, and it is already set up.')
+  expect(setUp).toContain('Objective, from GOAL.md: Make the suite green.')
+  expect(setUp).toContain('Turn 3 of 10.')
+  expect(setUp).toContain('Do not write them again.')
+  expect(setUp.includes('Do this now:')).toBe(false)
+  expect(setUp.includes('<objective>')).toBe(false)
+  // The rules are all there.
+  expect(setUp).toContain('While the goal is active:')
+  expect(setUp).toContain(DIR + '/BLOCKED.md')
+  expect(setUp).toContain('mcp__persist-mod__rest')
+  expect(setUp).toContain('GOAL MET')
+})
+
+test('resumePrompt: the message, where to read, and a pointer to the brief', () => {
+  const text = resumePrompt(DIR, fresh({ turns: 2 }), 'the user resumed the goal.', 'use the staging DB')
+  expect(text.split('\n')).toEqual([
+    'persist: the user resumed the goal. Turn 2 of 10, limits 1h 00m, 10 turns.',
+    'The user says:',
+    'use the staging DB',
+    `Read GOAL.md and PROGRESS.md in ${DIR} and carry on from the Next section. Call mcp__persist-mod__brief for the rules of the run.`,
+  ])
+  expect(resumePrompt(DIR, fresh(), 'the user extended the goal.', '').split('\n')).toHaveLength(2)
+})
+
+test('fit: wraps to the width and keeps a number of rows', () => {
+  expect(fit('one two three four', 9, 5)).toEqual(['one two', 'three', 'four'])
+  expect(fit('short', 20, 3)).toEqual(['short'])
+  // Rows that do not fit are dropped, and the last one kept says so.
+  expect(fit('one two three four five six', 9, 2)).toEqual(['one two', 'three…'])
+  // A word longer than a row is broken, a path for one.
+  expect(fit('/a/very/long/path/that/goes/on', 10, 5)).toEqual(['/a/very/lo', 'ng/path/th', 'at/goes/on'])
+  // Line breaks in the text are kept.
+  expect(fit('a b\nc d', 20, 5)).toEqual(['a b', 'c d'])
+  for (const row of fit('x'.repeat(95) + ' and more words to wrap around the edge', 12, 4)) {
+    expect(row.length <= 12).toBe(true)
+  }
+  expect(fit('', 10, 3)).toEqual([])
+})
+
+test('shares: the growing parts of the pane never take more rows than are free', () => {
+  for (let free = 0; free <= 60; free++) {
+    const got = shares(free)
+    const rows = got.goal + got.out + (got.next > 0 ? got.next + 2 : 0) + (got.done > 0 ? got.done + 2 : 0)
+    expect(rows <= free).toBe(true)
+  }
+  // A small pane keeps the goal and the check, and drops the lists.
+  expect(shares(6)).toEqual({ goal: 3, out: 3, next: 0, done: 0 })
+  // A tall one gives every part what it wants.
+  expect(shares(60)).toEqual({ goal: 5, out: 10, next: 6, done: 6 })
+  expect(shares(0)).toEqual({ goal: 0, out: 0, next: 0, done: 0 })
+})
