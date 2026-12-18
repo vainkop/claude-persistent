@@ -1,0 +1,15 @@
+{
+  "name": "vainkop",
+  "description": "Personal Claude Code plugins",
+  "owner": {
+    "name": "vainkop"
+  },
+  "plugins": [
+    {
+      "name": "persist",
+      "source": "./plugins/persist",
+      "description": "Keep a session working toward a goal until a check script passes, a deadline hits or a turn limit is reached",
+      "category": "productivity"
+    }
+  ]
+}
